@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ConfigStore, isListed, parseConfig, rawId, resolveRef, validateNickname } from '../src/shared/config'
+import { ConfigStore, DEFAULT_CONFIG_TEXT, isListed, parseConfig, rawId, resolveRef, validateNickname } from '../src/shared/config'
+import { USERNAME_RE } from '../src/shared/tools'
 
 const config = parseConfig(
   JSON.stringify({
@@ -63,6 +64,13 @@ describe('nicknames', () => {
     expect(validateNickname('me')).not.toBeNull()
     expect(validateNickname('  ')).not.toBeNull()
   })
+
+  test('reject control characters, direction marks and line separators', () => {
+    for (const bad of ['leo\u202e', 'le\u0085o', 'leo\u2028x', 'leo\u2029x', 'le\u200fo', 'le\u0007o', 'le\no']) {
+      expect(validateNickname(bad)).not.toBeNull()
+    }
+    expect(validateNickname('Leo Perera-2')).toBeNull()
+  })
 })
 
 describe('ConfigStore', () => {
@@ -116,5 +124,69 @@ describe('ConfigStore', () => {
     store.reload()
     expect(store.error()).toContain('config.json is invalid')
     expect(store.get().away.schedules.map(s => s.from)).toEqual(['18:00'])
+  })
+})
+
+describe('chatCreation', () => {
+  test('off unless turned on, in a new config and in the example', () => {
+    expect(parseConfig('{}').chatCreation).toEqual({ enabled: false })
+    expect(parseConfig(JSON.stringify({ chatCreation: { enabled: true } })).chatCreation.enabled).toBe(true)
+    const example = parseConfig(readFileSync(join(import.meta.dir, '../config.example.json'), 'utf8'))
+    expect(example.chatCreation.enabled).toBe(false)
+  })
+})
+
+describe('updates.check', () => {
+  test('on unless turned off, in a new config and in the example', () => {
+    expect(parseConfig('{}').updates.check).toBe(true)
+    expect(parseConfig('{"updates":{}}').updates.check).toBe(true)
+    expect(parseConfig(JSON.stringify({ updates: { check: false } })).updates.check).toBe(false)
+    expect(parseConfig(JSON.stringify({ updates: { check: true } })).updates.check).toBe(true)
+    expect(parseConfig(DEFAULT_CONFIG_TEXT).updates.check).toBe(true)
+    expect(JSON.parse(DEFAULT_CONFIG_TEXT).updates).toEqual({ check: true })
+    const example = parseConfig(readFileSync(join(import.meta.dir, '../config.example.json'), 'utf8'))
+    expect(example.updates.check).toBe(true)
+  })
+})
+
+describe('files.protectedDirs', () => {
+  test('empty unless set, in a new config; the example parses', () => {
+    expect(parseConfig('{}').files).toEqual({ protectedDirs: [] })
+    const example = parseConfig(readFileSync(join(import.meta.dir, '../config.example.json'), 'utf8'))
+    expect(example.files.protectedDirs).toEqual(['~/work/clients', '/srv/backups'])
+  })
+
+  test('takes absolute folders and ones starting with ~, trimmed', () => {
+    const abs = process.platform === 'win32' ? 'C:\\secrets' : '/srv/secrets'
+    const dirs = ['~', '~/work/clients', '~\\notes', abs, ` ${abs} `]
+    expect(parseConfig(JSON.stringify({ files: { protectedDirs: dirs } })).files.protectedDirs).toEqual(['~', '~/work/clients', '~\\notes', abs, abs])
+  })
+
+  test('refuses relative folders, ~user, empty entries, control characters and the wrong type', () => {
+    for (const bad of ['work/secrets', './x', '~bob/x', '', '   ', '/srv/a\nb', '/srv/a\u0007', 5, null]) {
+      expect(() => parseConfig(JSON.stringify({ files: { protectedDirs: [bad] } }))).toThrow()
+    }
+    expect(() => parseConfig(JSON.stringify({ files: { protectedDirs: '/srv/x' } }))).toThrow()
+  })
+
+  test('a broken protectedDirs keeps the last good config', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tgmcp-'))
+    const path = join(dir, 'config.json')
+    writeFileSync(path, JSON.stringify({ files: { protectedDirs: ['~/a'] } }))
+    const store = new ConfigStore(path)
+    writeFileSync(path, JSON.stringify({ files: { protectedDirs: ['relative'] } }))
+    store.reload()
+    expect(store.error()).toContain('config.json is invalid')
+    expect(store.get().files.protectedDirs).toEqual(['~/a'])
+  })
+})
+
+describe('USERNAME_RE', () => {
+  test('Telegram\'s username rules', () => {
+    for (const ok of ['acme_support', '@acme_support', 'Abcde', 'a1234', 'a_b_c_d']) expect(USERNAME_RE.test(ok)).toBe(true)
+    for (const bad of ['abcd', '1abcde', '_abcde', 'abcde_', 'ab__cd', 'ab-cde', 'a'.repeat(33), '@@abcde', 'ab cde']) {
+      expect(USERNAME_RE.test(bad)).toBe(false)
+    }
+    expect(USERNAME_RE.test('a'.repeat(32))).toBe(true)
   })
 })

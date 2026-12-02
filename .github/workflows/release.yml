@@ -36,7 +36,7 @@ env:
 jobs:
   tray:
     # The Windows tray app, self-contained in one exe, so it runs without .NET installed.
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -63,7 +63,7 @@ jobs:
   build:
     # macOS, because the macOS archives include the menu bar app. Bun cross-compiles the rest.
     needs: tray
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
@@ -115,7 +115,8 @@ jobs:
           set -euo pipefail
           version=$(jq -r .version package.json)
           python3 -m http.server 8765 -b 127.0.0.1 -d dist/assets >/dev/null 2>&1 &
-          sleep 1
+          for i in $(seq 1 40); do curl -sf -o /dev/null http://127.0.0.1:8765/ && break; sleep 0.25; done
+          curl -sf -o /dev/null http://127.0.0.1:8765/ || { echo "The download server on 127.0.0.1:8765 did not start within 10 seconds." >&2; exit 1; }
           TGMCP_DOWNLOAD_URL=http://127.0.0.1:8765 TGMCP_INSTALL_DIR="$RUNNER_TEMP/bin" TGMCP_APP_DIR="$RUNNER_TEMP/Applications" \
             sh dist/assets/tgmcp-installer.sh
           "$RUNNER_TEMP/bin/tgmcp" version | tee version.txt
@@ -174,7 +175,7 @@ jobs:
   publish:
     needs: [build, install]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write

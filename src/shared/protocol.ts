@@ -11,7 +11,19 @@ export interface PeerInfo {
   isForum?: boolean
   /** A Telegram support account: type 'user', but not a person to send an away reply to. */
   isSupport?: boolean
+  /** A basic (legacy) group, not a supergroup: type 'group' too, but it can't be a channel's discussion group. */
+  basicGroup?: boolean
 }
+
+/**
+ * The header a menu bar or tray app sends on /ui requests to say which newer approval kinds it can
+ * show, comma separated. `create`: it shows a new-chat card as one (Create / Deny), not as a send.
+ * An app that doesn't send it never sees a create card and can't decide one.
+ */
+export const UI_FEATURES_HEADER = 'x-tgmcp-features'
+/** Which app is asking, and its version: `menubar/1.3.0` or `tray/1.3.0`. The daemon tells the user when it differs from its own. */
+export const UI_APP_HEADER = 'x-tgmcp-app'
+export type UiFeature = 'create'
 
 export interface MessageInfo {
   id: number
@@ -96,15 +108,19 @@ export interface TgEvent {
   takeover?: { action: 'start'; instruction: string; minutes: number } | { action: 'stop' }
   /** Set on the notices a moderator's /bots command sends: this chat (or every chat) is paused, or no longer. */
   moderation?: { action: 'pause'; all: boolean; until: string; minutes: number } | { action: 'resume'; all: boolean }
+  /** Handed over from the chat's history after a gap (a desk's catch-up), not live. */
+  caughtUp?: boolean
 }
 
 // ---- tool results ------------------------------------------------------------------
 
 /**
  * What waits for a yes: a new message, or an edit or delete of one a session sent, where sending
- * needs approval (the chat sees the change, so it needs the same yes as a send).
+ * needs approval (the chat sees the change, so it needs the same yes as a send). Or a new channel or
+ * supergroup (telegram_create_chat), which always waits, and only the menu bar or tray can approve.
+ * An app older than `create` shows it as a send: `to` and `text` describe the new chat in full.
  */
-export type ApprovalAction = 'send' | 'edit' | 'delete'
+export type ApprovalAction = 'send' | 'edit' | 'delete' | 'create'
 
 export interface ApprovalRequest {
   id: string
@@ -115,10 +131,19 @@ export interface ApprovalRequest {
   /** An edit: the text the chat sees now (`text` is the new text). A delete: absent, `text` is the message to remove. */
   previousText?: string
   to: string
+  /** The chat's id (absent for a new chat, which has none yet, and from an older daemon). */
+  chatId?: number
+  /** The chat as the menu bar and tray cards show it next to `to`: name, @username, id and type (fmtPeer). */
+  detail?: string
   text: string
   reason: string
   /** The menu bar app is running, so the decision is made there. */
   uiActive: boolean
+  /**
+   * Set only when uiActive is false: the key the proxy sends back with its dialog's answer (__decide).
+   * It reaches only the session that asked, and the proxy never shows it to the model.
+   */
+  dialogKey?: string
   /** First message to a chat on neither autoSend nor requireApproval: the approver also picks which list it joins. */
   firstTime: boolean
   nickname: string | null
@@ -152,11 +177,14 @@ export interface SentRecord {
 
 export interface UiApproval {
   id: string
-  /** send: a new message (text). edit: messageId would change from previousText to text. delete: messageId, saying text, would go for everyone. */
+  /**
+   * send: a new message (text). edit: messageId would change from previousText to text. delete: messageId,
+   * saying text, would go for everyone. create: a new chat named in `to`, described in `text` (chatId 0).
+   */
   action: ApprovalAction
   messageId: number | null
   previousText: string | null
-  /** The chat it goes to, for its avatar (GET /ui/avatars/:chatId). */
+  /** The chat it goes to, for its avatar (GET /ui/avatars/:chatId). 0 for a create: the chat doesn't exist yet. */
   chatId: number
   to: string
   detail: string
@@ -179,6 +207,8 @@ export interface UiSession {
   monitors: number
   pending: number
   watches: WatchSpec[]
+  /** The desk this session holds, if any. */
+  desk?: string
 }
 
 /**
@@ -308,7 +338,11 @@ export interface ToolResult {
 // ---- bridge protocol: per-session MCP proxy <-> daemon, JSON over one WebSocket ----
 
 export type ClientMessage =
-  | { t: 'hello'; sessionId: string; label: string; channel: boolean; watches: WatchSpec[] }
+  /**
+   * `desk`: the proxy was started with --desk; it then speaks as that desk's session (shared/desks.ts).
+   * `startedAt`: when the proxy started (ms); of two proxies for one desk, the newer holds it.
+   */
+  | { t: 'hello'; sessionId: string; label: string; channel: boolean; watches: WatchSpec[]; desk?: string; startedAt?: number }
   | { t: 'call'; id: number; method: string; params: unknown }
 
 export type ServerMessage =

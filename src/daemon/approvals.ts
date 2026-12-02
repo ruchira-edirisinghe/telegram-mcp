@@ -1,12 +1,28 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import type { OutgoingFile } from '../shared/media'
 import type { ApprovalAction, PeerInfo, ToolResult } from '../shared/protocol'
 import type { StickerRef } from './telegram'
 import { newId } from './sessions'
 
+/** A new channel or supergroup, as telegram_create_chat asked for it (username without the @). */
+export interface CreateChatSpec {
+  type: 'channel' | 'supergroup'
+  title: string
+  description?: string
+  username?: string
+  /**
+   * A channel's discussion group: a new supergroup with this title, or an existing one (its username
+   * too, so a block by @username placed while the request waits still applies).
+   */
+  discussion?: { kind: 'new'; title: string } | { kind: 'existing'; chatId: number; username: string | null; label: string }
+}
+
 export interface PendingSend {
   id: string
-  /** Absent means a send. An edit or delete is of a message this session sent (messageId). */
+  /** Absent means a send. An edit or delete is of a message this session sent (messageId). A create makes a new chat (`create`). */
   action?: ApprovalAction
+  /** What a create makes. chatId is 0 then: the chat doesn't exist yet. */
+  create?: CreateChatSpec
   messageId?: number
   /** An edit: the text the chat sees now. `text` is the new text; for a delete, the message to remove. */
   previousText?: string
@@ -45,6 +61,13 @@ export interface PendingSend {
    * the waiting tool call.
    */
   askedInUi: boolean
+  /**
+   * The draft's own key, made when it is created. Only the session that asked gets it, in its tool
+   * result (ApprovalRequest.dialogKey), and only when its Claude Code dialog decides (no menu bar or
+   * tray running). A dialog answer (__decide) must carry it, so nothing else holding the daemon's
+   * token can answer for that dialog. Never in text the model sees, in a log line or in /ui/state.
+   */
+  dialogKey: string
 }
 
 export type Remember = 'autoSend' | 'requireApproval'
@@ -52,6 +75,8 @@ export type Remember = 'autoSend' | 'requireApproval'
 export interface DecideOptions {
   remember?: Remember
   nickname?: string
+  /** The menu bar or tray app deciding said it shows new-chat cards as such (UI_FEATURES_HEADER). */
+  uiCreate?: boolean
 }
 
 export interface Outcome {
@@ -74,8 +99,8 @@ export class Approvals {
     private readonly now: () => number = Date.now,
   ) {}
 
-  create(p: Omit<PendingSend, 'id' | 'createdAt'>): PendingSend {
-    const item = { ...p, id: newId('a_'), createdAt: this.now() }
+  create(p: Omit<PendingSend, 'id' | 'createdAt' | 'dialogKey'>): PendingSend {
+    const item = { ...p, id: newId('a_'), createdAt: this.now(), dialogKey: randomBytes(32).toString('hex') }
     this.#items.set(item.id, item)
     return item
   }
@@ -84,6 +109,14 @@ export class Approvals {
   peek(id: string): PendingSend | undefined {
     const item = this.#items.get(id)
     return item && this.now() - item.createdAt <= this.ttlMs ? item : undefined
+  }
+
+  /** Whether `key` is this waiting draft's dialog key. False for anything else, a draft that isn't waiting included. */
+  dialogKeyMatches(id: string, key: unknown): boolean {
+    const item = this.peek(id)
+    if (!item || typeof key !== 'string') return false
+    const [a, b] = [Buffer.from(key), Buffer.from(item.dialogKey)]
+    return a.length === b.length && timingSafeEqual(a, b)
   }
 
   list(): PendingSend[] {
@@ -122,13 +155,17 @@ export class Approvals {
     })
   }
 
-  sweep(): void {
+  /** Settles every draft nobody decided in time, and returns them. */
+  sweep(): PendingSend[] {
     const now = this.now()
+    const expired: PendingSend[] = []
     for (const [id, item] of this.#items) {
       if (now - item.createdAt <= this.ttlMs) continue
       this.#items.delete(id)
       this.settle(id, { approved: false, result: { text: expiredText(item, this.ttlMs / 60_000), isError: true } })
+      expired.push(item)
     }
+    return expired
   }
 }
 
@@ -138,6 +175,8 @@ function expiredText(item: PendingSend, minutes: number): string {
       return `Nobody approved the edit of message #${item.messageId} in ${item.chatLabel} within ${minutes} minutes. It was not edited.`
     case 'delete':
       return `Nobody approved deleting message #${item.messageId} in ${item.chatLabel} within ${minutes} minutes. It was not deleted.`
+    case 'create':
+      return `Nobody approved the ${item.chatLabel} within ${minutes} minutes. Nothing was created.`
     case 'send':
       return `Nobody approved the message to ${item.chatLabel} within ${minutes} minutes. Nothing was sent.`
   }

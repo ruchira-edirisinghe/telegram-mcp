@@ -39,5 +39,17 @@
     "moderators": [1188107983, 1269534379],
     "defaultMinutes": 60,
     "maxMinutes": 1440
+  },
+  "chatCreation": {
+    "enabled": false
+  },
+  "files": {
+    "protectedDirs": ["~/work/clients", "/srv/backups"]
+  },
+  "updates": {
+    "check": true
+  },
+  "desks": {
+    "desk": { "chats": [] }
   }
 }

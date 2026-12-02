@@ -1,13 +1,14 @@
 import { join } from 'node:path'
 import { firstName } from '../shared/away'
-import { ConfigStore, isListed } from '../shared/config'
+import { ConfigStore, deskOf, isListed } from '../shared/config'
 import { ensureHome, makeLogger } from '../shared/files'
 import { getPaths, getPort, type Paths } from '../shared/paths'
-import { ensureToken, loadCredentials, openSecretStore, type SecretStore } from '../shared/secrets'
+import { ensureToken, ensureUiToken, loadCredentials, openSecretStore, type SecretStore } from '../shared/secrets'
 import { Approvals } from './approvals'
 import { Pauses } from './moderation'
 import { moderatorCommand } from '../shared/moderation'
 import { AvatarCache } from './avatars'
+import { DeskStore } from './desk-store'
 import { AwayResponder } from './away'
 import { PageBot } from './page-bot'
 import { Pager, pageTrigger } from './pager'
@@ -16,6 +17,10 @@ import { openSessionStorage } from './session-store'
 import { Service, describeMessage } from './service'
 import { SessionHub, type HubOptions } from './sessions'
 import { MtcuteTelegram, type TelegramPort } from './telegram'
+import { cleanBackupsAtStart, DaemonUpdates, spawnUpdater } from './updates'
+import { isCompiled, VERSION } from '../shared/runtime'
+import { UpdateChecker } from '../update/checker'
+import type { GitHubDeps } from '../update/github'
 
 /** How old an incoming /page or keyword can be and still page. */
 export const PAGE_MAX_AGE_MS = 2 * 60_000
@@ -33,6 +38,14 @@ export interface DaemonOptions {
   pageBotToken?: string | null
   pageBotFetch?: (url: string, init?: RequestInit) => Promise<Response>
   pageTickMs?: number
+  /** Tests: a fake GitHub, a release build or not, and what starting the updater and stopping for it do. */
+  update?: {
+    github?: GitHubDeps
+    releaseBuild?: boolean
+    spawnUpdate?: (version: string) => void
+    /** What POST /admin/update/stop does. runDaemon stops cleanly and exits 75; by default only a log line. */
+    onStopForUpdate?: () => void
+  }
 }
 
 export async function createDaemon(o: DaemonOptions) {
@@ -41,6 +54,8 @@ export async function createDaemon(o: DaemonOptions) {
   ensureHome(o.paths)
   const secrets = o.secrets ?? openSecretStore(o.paths)
   const token = await ensureToken(secrets)
+  // The menu bar and tray apps' own token: the bridge token above doesn't open their routes.
+  const uiToken = await ensureUiToken(secrets, token)
   const store = new ConfigStore(o.paths.config, log)
   const tg =
     o.telegram ??
@@ -49,7 +64,19 @@ export async function createDaemon(o: DaemonOptions) {
       loadCredentials: () => loadCredentials(secrets),
       log,
     })
-  const hub = new SessionHub({ log, ...o.hub })
+  // Desks (config.json "desks") keep their watches and undelivered messages in desks.json across restarts.
+  const hub = new SessionHub({
+    log,
+    deskFor: chat => deskOf(store.get(), chat),
+    // While no valid config.json has loaded since start, which desks it lists is unknown: keep them all
+    // (desks.json stays as it is) until one does.
+    deskConfigured: name => store.writesRefused() !== null || Object.hasOwn(store.get().desks, name),
+    // A proxy that waited for a desk got it: it gets the catch-up a hello would have started.
+    onDeskHolder: sid => void service.catchUpDesk(sid).catch(e => log(`${sid}: catch-up failed: ${e instanceof Error ? e.message : String(e)}`)),
+    saveDelayMs: 250,
+    desks: new DeskStore(join(o.paths.home, 'desks.json'), log),
+    ...o.hub,
+  })
   const approvals = new Approvals()
 
   // Pages ring the menu bar / tray (they read them from /ui/state) and, with a pager bot, the phone.
@@ -96,7 +123,7 @@ export async function createDaemon(o: DaemonOptions) {
     hub,
     approvals,
     // A key that opens this one session's stream and nothing else: the URL ends up in Claude transcripts.
-    eventsUrl: sid => `ws://127.0.0.1:${port}/events?session=${sid}&key=${eventsKey(token, sid)}`,
+    eventsUrl: sid => `ws://127.0.0.1:${port}/events?session=${sid}&key=${eventsKey(token, sid, hub.eventsEpoch(sid))}`,
     recentPath: join(o.paths.home, 'recent.json'),
     downloadsDir: o.paths.downloads,
     mcpHome: o.paths.home,
@@ -106,10 +133,30 @@ export async function createDaemon(o: DaemonOptions) {
     pauses,
   })
 
+  const releaseBuild = o.update?.releaseBuild ?? isCompiled()
+  // The update of the version before this one left the old exes beside the new ones (Windows can't
+  // delete a running exe). This version runs now, so they can go.
+  if (isCompiled()) cleanBackupsAtStart(o.paths.home, process.execPath)
+  const checker = new UpdateChecker({
+    home: o.paths.home,
+    version: VERSION,
+    releaseBuild,
+    enabled: () => store.get().updates.check !== false,
+    github: o.update?.github,
+    log,
+  })
+  const updates = new DaemonUpdates({
+    home: o.paths.home,
+    checker,
+    spawnUpdate: o.update?.spawnUpdate ?? spawnUpdater(o.paths.home, log),
+    log,
+  })
+
   // Bind first: if another daemon already owns the port, fail before touching the Telegram session.
   const server = startServer({
     port: o.port,
     token,
+    uiToken,
     secrets: { kind: secrets.kind, where: secrets.where },
     service,
     hub,
@@ -118,11 +165,16 @@ export async function createDaemon(o: DaemonOptions) {
     avatars: new AvatarCache({ dir: o.paths.avatars, fetch: chatId => tg.profilePhoto(chatId), log }),
     log,
     startedAt,
+    updates,
+    onStopForUpdate: o.update?.onStopForUpdate ?? (() => log('asked to stop for an update, but this daemon was not started by runDaemon: staying up')),
   })
   port = server.port ?? o.port
+  checker.start()
   store.watch()
 
   tg.onMessage(msg => {
+    // Every chat's @username as it comes, so the desk checks find a desk that lists a chat that way.
+    service.notePeer(msg.chat)
     if (msg.outgoing) {
       // The message's own time: a catch-up after sleep replays old sends, which mustn't count as just now.
       const sentAt = Date.parse(msg.date)
@@ -146,6 +198,8 @@ export async function createDaemon(o: DaemonOptions) {
     // A moderator's "/bots stop|resume" is handled here and goes no further: no page, no away reply,
     // and no session sees it. The pause is in force before this returns.
     if (moderatorCommand(store.get(), msg, tg.state().me?.id)) {
+      // A desk notes it as seen, so a later catch-up from history never hands it over.
+      hub.observe(msg)
       service
         .handleModeratorMessage(msg)
         .then(line => line && log(line))
@@ -174,9 +228,10 @@ export async function createDaemon(o: DaemonOptions) {
     void away.onIncoming(msg, trigger !== null)
     // Taking a chat off autoReply ends listening to it at once, even for existing watches. A chat
     // handed over with /reply is listened to for as long as the takeover lasts.
-    if (!hub.takeoverOf(msg.chatId) && !isListed(store.get(), 'autoReply', msg.chat)) return
+    // A desk chat's message that no session hears is still noted, so a catch-up never hands it over later.
+    if (!hub.takeoverOf(msg.chatId) && !isListed(store.get(), 'autoReply', msg.chat)) return hub.observe(msg)
     // While a moderator has Claude paused here, no session hears this chat.
-    if (service.paused(msg.chatId)) return
+    if (service.paused(msg.chatId)) return hub.observe(msg)
     const n = hub.dispatch(msg, m => describeMessage(store, m))
     if (n > 0) log(`message ${msg.chatId}:${msg.id} -> ${n} session(s)`)
   })
@@ -188,22 +243,27 @@ export async function createDaemon(o: DaemonOptions) {
 
   const timer = setInterval(() => {
     for (const sid of hub.sweep()) log(`session ${sid} expired, its watches are gone`)
-    approvals.sweep()
+    // A desk whose catch-up found Telegram not connected yet gets it once Telegram is.
+    service.catchUpWaiting()
+    service.sweepApprovals()
   }, 30_000)
 
   return {
     port,
     token,
+    uiToken,
     store,
     tg,
     hub,
     pager,
     service,
     async stop() {
+      checker.stop()
       clearInterval(timer)
       clearInterval(pageTimer)
       away.stop()
       bot?.stop()
+      hub.flush()
       server.stop(true)
       store.close()
       await tg.stop()
@@ -216,7 +276,14 @@ export async function runDaemon(): Promise<void> {
   const log = makeLogger(paths)
   let daemon: Awaited<ReturnType<typeof createDaemon>>
   try {
-    daemon = await createDaemon({ paths, port: getPort(), log })
+    daemon = await createDaemon({
+      paths,
+      port: getPort(),
+      log,
+      // The updater swapped the files: exit with 75 ("start me again") so launchd, systemd or the tray
+      // starts the new version. A daemon run by hand in a terminal stays stopped, and the updater says so.
+      update: { onStopForUpdate: () => void shutdown('update', 75) },
+    })
   } catch (e) {
     log(`daemon failed to start: ${e instanceof Error ? e.message : e}`)
     process.exit(1)
@@ -224,13 +291,13 @@ export async function runDaemon(): Promise<void> {
   log(`daemon up on 127.0.0.1:${daemon.port} (pid ${process.pid}), home ${paths.home}`)
 
   let stopping = false
-  const shutdown = async (signal: string) => {
+  async function shutdown(signal: string, code = 0) {
     if (stopping) return
     stopping = true
     log(`${signal}: shutting down`)
     // Closing the client cleanly saves the update state, so the next start catches up without duplicates.
     await Promise.race([daemon.stop(), new Promise(r => setTimeout(r, 8_000))])
-    process.exit(0)
+    process.exit(code)
   }
   process.on('SIGTERM', () => void shutdown('SIGTERM'))
   process.on('SIGINT', () => void shutdown('SIGINT'))

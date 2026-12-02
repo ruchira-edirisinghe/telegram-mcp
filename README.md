@@ -59,22 +59,43 @@ tgmcp mcp-add                     # prints the `claude mcp add` command for your
 tgmcp status
 ```
 
-`tgmcp install` (the launchd agent) is macOS-only. On Linux, run `tgmcp daemon` from a systemd user service (or any way that keeps it running). On Windows, keep `tgmcp daemon` running in a terminal. `tgmcp menubar` starts the menu bar app on macOS and the [tray app](#tray-app-windows) on Windows. Everything else works the same.
+`tgmcp install` (the launchd agent) is macOS-only. On Linux, run `tgmcp daemon` from a systemd user service (or any way that keeps it running). On Windows, `tgmcp menubar` starts the tray app, and the tray app starts `tgmcp daemon` in the background whenever none is running (or keep it running in a terminal yourself; the tray then leaves it alone). `tgmcp menubar` starts the menu bar app on macOS and the [tray app](#tray-app-windows) on Windows. Everything else works the same.
 
-**Upgrading** a release: run the installer again, then `tgmcp install && tgmcp menubar` to restart both on the new version. Each new version is a new program to macOS, so it asks once more whether tgmcp and "Telegram MCP" may use the "telegram-mcp" Keychain item: choose **Always Allow**. **Moving from a checkout to a release**: `tgmcp install` points the launchd agent at whichever `tgmcp` runs it, so check `which tgmcp` (a `bun link` in `~/.bun/bin` may come first on your PATH), then run `tgmcp install`, `tgmcp menubar` and `tgmcp mcp-add` again. Your config, login and secrets stay where they are.
+**Upgrading**: from 1.3.0 on, tgmcp updates itself; see [Updating](#updating). From an older release, run the installer again, then `tgmcp install && tgmcp menubar` to restart both on the new version. Each new version is a new program to macOS, so it asks once more whether tgmcp and "Telegram MCP" may use the "telegram-mcp" Keychain item: choose **Always Allow**. **Moving from a checkout to a release**: `tgmcp install` points the launchd agent at whichever `tgmcp` runs it, so check `which tgmcp` (a `bun link` in `~/.bun/bin` may come first on your PATH), then run `tgmcp install`, `tgmcp menubar` and `tgmcp mcp-add` again. Your config, login and secrets stay where they are.
 
-`tgmcp call <tool> '<json>'` runs any tool as a one-off session, e.g. `tgmcp call telegram_get_rules`.
+`tgmcp call <tool> '<json>'` runs any tool as a one-off session, e.g. `tgmcp call telegram_get_rules`. It runs the listed tools only: names starting with `__` are the MCP proxy's own calls (such as the dialog's answer) and are refused.
 
 API credentials come from `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` if set, otherwise the OS keystore (`tgmcp login` saves them there). Get them at https://my.telegram.org → API development tools.
 
+## Updating
+
+```sh
+tgmcp update --check   # say whether a newer release is out; installs nothing
+tgmcp update           # show the release notes, say what updating costs, ask, then install
+tgmcp update --yes     # answer yes when there is no terminal to ask on
+```
+
+The daemon looks for a new release on its own, 3 minutes after it starts and then about every 12 hours, only in a release build. When there is one, the menu bar app (macOS) or the tray app (Windows) shows **tgmcp X.Y.Z is out** with **Update…**, and one notification per version; `tgmcp status` says so too. **Updates** (menu bar) or **Check for updates** (tray) looks now. To turn the automatic check off, set `"updates": { "check": false }` in `config.json`; checking by hand still works.
+
+Nothing installs until you say yes. An update installs `tgmcp` and the app together, then restarts both and checks that both came back on the new version:
+
+- **What it trusts:** the latest release on GitHub (`iddhi-sulakshana/telegram-mcp`) and nothing else; no setting changes where it looks. It downloads the archive for your computer, checks its sha256 against the `.sha256` file published beside it, and installs only a version newer than the one you have. A prerelease is never offered.
+- **What restarting costs:** drafts waiting for approval are dropped (the confirmation says how many wait), and open Claude sessions reconnect by themselves but keep running their old `tgmcp mcp` until they restart or `/mcp` reconnects.
+- **macOS:** the new version is a new program to macOS, so it asks once whether tgmcp and Telegram MCP may use the "telegram-mcp" Keychain item: choose **Always Allow**.
+- **The daemon coming back:** launchd starts it again on macOS, the tray app on Windows, and on Linux a systemd user service with `Restart=on-failure` (or `always`). A daemon you run by hand in a terminal stays stopped, and the update says so.
+- **Going back:** the old version is kept beside the new one, as `tgmcp.previous` and `Telegram MCP.app.previous` on macOS and Linux, or `tgmcp.exe.old` and `TelegramMCPTray.exe.old` on Windows (until the new version has started once). Stop the daemon and the app, move the old files back, and start them again.
+
+A checkout (`bun src/cli.ts`) never updates itself: use `git pull` and `bun install`.
+
 ## Secrets
 
-Nothing secret is kept in a plain file. Three secrets go to the operating system's keystore through `Bun.secrets`, under the service `telegram-mcp`: the login Keychain on macOS, Credential Manager on Windows, and the Secret Service (GNOME Keyring, KWallet, via libsecret) on Linux.
+Nothing secret is kept in a plain file. Four secrets go to the operating system's keystore through `Bun.secrets`, under the service `telegram-mcp`: the login Keychain on macOS, Credential Manager on Windows, and the Secret Service (GNOME Keyring, KWallet, via libsecret) on Linux.
 
 | Secret | What it is |
 | --- | --- |
 | `session-key` | Encrypts the Telegram auth key inside `session.db` (AES-256-GCM) |
-| `token` | Shared secret for the local API, so web pages and other users can't talk to the daemon |
+| `token` | Claude sessions' secret for the local API (`/bridge`, `/events`, `/status`), so web pages and other users can't talk to the daemon. The MCP proxies and `tgmcp call` read it. Clients send it in the `Authorization: Bearer` header, also on WebSocket upgrades; a token in the URL is refused |
+| `ui-token` | The menu bar and tray apps' own secret, for `/ui/*` and `/admin/*` (the CLI commands that call those routes use it too). The daemon makes it on start. `token` doesn't open those routes (403), `ui-token` doesn't open `/bridge` or `/status` (403), and the MCP proxies never read it. Sent the same way, in the `Authorization: Bearer` header |
 | `credentials` | api_id / api_hash |
 
 **Why the session key matters.** A Telegram auth key *is* your login: whoever copies it is you, with no code and no 2FA asked. `session.db` still holds the peer cache and update state, but its auth key rows are sealed with `session-key`. A copy of the folder alone (a backup, a synced dotfiles repo, a stolen disk image, or an infostealer that grabs `~/.config`) doesn't give anyone your account.
@@ -83,9 +104,11 @@ Nothing secret is kept in a plain file. Three secrets go to the operating system
 
 **Upgrading from an older version.** On its first start the daemon moves `token` and `credentials.json` into the keystore, checks they read back, and deletes the files. It seals the auth key in `session.db` and scrubs the old copy (secure delete, `VACUUM`, WAL truncated). The token value stays the same, so the Monitor URLs of running sessions keep working. Proxies and the menu bar app started before the upgrade still look for the file: run `/mcp` → reconnect in open Claude sessions and `tgmcp menubar` once. The unsealed key may still sit in older backups. To retire it, end the session in Telegram (Settings → Devices) and run `tgmcp login` again.
 
-**The menu bar app** reads the token from the Keychain itself. The first time, and again after each rebuild (`tgmcp menubar`), macOS asks whether "TelegramMCPBar" may use the "telegram-mcp" item: choose **Always Allow**.
+**The menu bar app** reads `ui-token` from the Keychain itself. The first time, and again after each rebuild (`tgmcp menubar`), macOS asks whether "TelegramMCPBar" may use the "telegram-mcp" item: choose **Always Allow**.
 
-**No keystore?** On a machine without one (a headless Linux box, say), set `TELEGRAM_MCP_SECRET_STORE=file` for the daemon, the proxies and the CLI. The secrets then go to `token`, `credentials.json` and `session.key` in the home folder, mode 0600. There is no automatic fallback: if the keystore fails, the error says so instead of quietly writing files. `tgmcp status` shows where the secrets are and warns about leftover plain files.
+**Two tokens, and what they don't stop.** Splitting `token` and `ui-token` keeps a Claude session's own channel (the MCP proxy) away from the routes meant for you at the menu bar or tray. It is not a sandbox: like every secret here, `ui-token` sits in the same keystore (or, with files, the same folder), so code that runs as you can still read it (see "What it doesn't stop" above). Update the daemon and the menu bar or tray app together: an app older than the daemon still sends `token` and is refused.
+
+**No keystore?** On a machine without one (a headless Linux box, say), set `TELEGRAM_MCP_SECRET_STORE=file` for the daemon, the proxies and the CLI. The secrets then go to `token`, `ui-token`, `credentials.json` and `session.key` in the home folder, mode 0600. There is no automatic fallback: if the keystore fails, the error says so instead of quietly writing files. `tgmcp status` shows where the secrets are and warns about leftover plain files.
 
 ## Files
 
@@ -93,13 +116,13 @@ All in `~/.config/telegram-mcp/` (folder mode 0700; override with `TELEGRAM_MCP_
 
 | File | What |
 | --- | --- |
-| `config.json` | The rules file (below). Edits apply as soon as you save. A broken edit keeps the last good version and shows up in `tgmcp status`. |
+| `config.json` | The rules file (below). Edits apply as soon as you save. A broken edit keeps the last good version and shows up in `tgmcp status`. If it is already broken when the daemon starts, there is no good version to keep: the daemon refuses every send, edit, delete and create (reading still works) until the file is valid, and says so in `tgmcp status`, `telegram_status` and `daemon.log`. |
 | `session.db` | mtcute's session: peer cache, update state, and the auth key sealed with `session-key` |
 | `daemon.log` | The daemon log (`tgmcp logs`) |
 | `recent.json` | The last 20 sent messages (shown in the menu bar) |
 | `pauses.json` | Moderator pauses in force (see [Moderator commands](#moderator-commands)), so a restart doesn't lift one |
 | `avatars/` | Small (160×160) profile photos for the menu bar and tray avatars, `<chat id>.jpg` (or `.none` when the chat has none) |
-| `token`, `credentials.json`, `session.key` | Only with `TELEGRAM_MCP_SECRET_STORE=file` |
+| `token`, `ui-token`, `credentials.json`, `session.key` | Only with `TELEGRAM_MCP_SECRET_STORE=file` |
 
 The daemon listens on `127.0.0.1:47823` (`TELEGRAM_MCP_PORT`).
 
@@ -129,11 +152,25 @@ Downloads go to `~/Downloads/telegram-mcp/<chat>/` (`TELEGRAM_MCP_DOWNLOADS`), n
 
 **/bots** from a moderator pauses Claude in a chat or everywhere; see [Moderator commands](#moderator-commands).
 
+**chatCreation** lets sessions ask to create channels and supergroups; it is off by default. See [Creating chats](#creating-chats).
+
+**desks** give chats to one named session, so no two sessions answer the same chat and a restart loses nothing; none by default. See [Desks](#desks-one-session-per-chat).
+
 **/reply** hands one chat to the session that called `telegram_answer_reply`, for two hours or until `/reply stop`. Typing `/reply` in that chat counts as your approval, so the session's replies there go out without asking even when the chat is on `requireApproval`; `blocked` still refuses, and files still ask. Only a `/reply` you type on your phone or desktop counts: messages the daemon sent itself are ignored, and Claude cannot send a message that starts with `/reply`, formatted or not.
 
 **autoReply** chats are the ones Claude sessions may listen to. A session subscribes with `telegram_watch` and stays subscribed until it says stop. Every incoming message from that chat goes to every subscribed session, and each one decides how to reply (the auto reply happens on the Claude side). While subscribed, a session's replies to that chat go out without approval, unless the chat is also on `requireApproval` or `blocked`.
 
-**Files to a watched chat always ask**, even when the chat is on `autoSend`. While a session watches a chat it acts on what people there write, so "send me that file" may be their request, not yours. Text replies still follow the lists. Files to an `autoSend` chat that the session isn't watching go out without asking. Taking a chat off the list stops delivery at once.
+**Files always ask**, in every chat that isn't blocked, even on `autoSend`, in a watched chat or under a `/reply` takeover. A file can be anything on this machine, and "send me that file" may come from someone in a chat the session reads, not from you. Only you can approve a file, in the menu bar or tray app or in Claude Code's approval dialog; `telegram_confirm_send` can't. Text messages still follow the lists, and `blocked` still refuses. Deleting a file a session sent always waits for approval too, even on `autoSend`, and it is approved like any other delete: in the menu bar or tray app, in Claude Code's dialog, or, with neither, by `telegram_confirm_send` after you say yes in chat. Taking a chat off the list stops delivery at once.
+
+As a safety net, the send check also refuses common credential files (SSH keys, `.env` files, `.git-credentials`, cloud logins, `~/.claude`), a file with more than one hard link, and this tool's own files. That list can't name every secret on your machine: what protects you is the approval, so read the path on the card before you send.
+
+**Your own protected folders.** Add folders whose files are never sent under `files.protectedDirs` in `config.json`, each absolute or starting with `~`:
+
+```json
+"files": { "protectedDirs": ["~/work/clients", "/srv/backups"] }
+```
+
+A file anywhere inside one is refused like a file in `~/.ssh`, before any approval and again when you approve: links are resolved first (a link to the folder, or to a file in it, counts), and on Windows and macOS the letter case doesn't matter. A trailing separator makes no difference, and on Windows neither do trailing dots or spaces (Windows ignores them too). A folder that doesn't exist yet is protected by its path from the moment it is made. `tgmcp status`, `telegram_status` and `/status` warn about an entry that doesn't exist, names a file, or ends in a dot or space outside Windows. Only you set it, by editing `config.json`; no tool can change it, and the daemon picks up an edit at once. A relative path or one like `~bob/x` makes the config invalid, and the daemon keeps the last good one.
 
 **First message to a new chat.** A chat that is on neither `autoSend` nor `requireApproval` always needs approval. The approval also asks what should happen next time:
 - **Always allow** puts it on `autoSend`.
@@ -143,7 +180,7 @@ Approving also saves the chat under `chats`, with a suggested nickname you can e
 
 **Approval** happens in the first place available:
 1. The **menu bar app**, when it's running. The draft appears there and as a notification. Both offer Approve / Deny, or Deny / Ask every time / Always allow for a new chat. The Claude tool call waits for your click: Claude Code backgrounds it after 2 minutes, and the result arrives when you decide.
-2. A **Claude Code dialog** showing the exact recipient and text, plus the next-time choice and nickname for a new chat.
+2. A **Claude Code dialog** showing the exact recipient (with the chat's id, as on the menu bar and tray cards) and text, plus the next-time choice and nickname for a new chat. Each draft has its own key, which the daemon gives only to the proxy of the session that asked; the dialog's answer must carry it, so another program holding the daemon's token (`tgmcp call`, a second bridge posing as that session) can't answer the dialog for you. The key never shows in tool results, `daemon.log` or `/ui/state`.
 3. **In chat**: the tool returns an approval id. The model must ask you before it calls `telegram_confirm_send`. Here the model's word is the only check, so this path is narrower: it can't confirm a draft that is waiting in the menu bar app (even after Claude Code backgrounds the call), and a first message approved here always saves the chat as "ask every time". Only you can make a chat "always allow", in the menu bar's Contacts page, an approval there, the dialog, or `config.json`.
 
 Nothing is sent unless you accept. Drafts expire after 20 minutes. The rules are checked again at send time.
@@ -164,11 +201,12 @@ Nothing is sent unless you accept. Drafts expire after 20 minutes. The rules are
 | `telegram_send_message` | send, following the rules |
 | `telegram_delete_message` | delete a message this session sent recently, for everyone in the chat; same limits as edit (its own messages only; at once where sending needs no approval, after your approval where it does, refused where blocked), logged, can't be undone |
 | `telegram_edit_message` | change the text of a text message this session sent recently (chat and message id). The chat sees the new text, so it follows the sending rules: at once where sending needs no approval, after your approval where it does (you see the old and the new text), refused where blocked. Never another session's message, yours (the Page button's included), the pager's or an away reply. The footer is added again, Recently sent shows it as edited and keeps the original, and `daemon.log` has a line for each edit |
-| `telegram_send_file` | send a local file with a caption, following the same rules (but see files to watched chats, above); credentials and this tool's own files are always refused |
+| `telegram_send_file` | send a local file with a caption; it always waits for your approval (see files, above) and blocked chats refuse it. As a safety net, common credential files (SSH keys, `.env` files, `.git-credentials`, cloud logins, `~/.claude` and `~/.claude.json`), hard-linked files and this tool's own files are refused too; the list isn't complete, so your approval is what protects you |
 | `telegram_send_sticker` | re-send a sticker someone posted (by chat and message id), following the same rules; stickers take no caption, so no footer |
 | `telegram_page` | page the user for something that needs a human now: the desktop rings until they ack, and the phone gets a push (see [Pages](#pages)) |
 | `telegram_list_topics` | list a forum group's topics (id and title), to find the one named after a project before watching it |
 | `telegram_create_topic` | create a forum topic in a group with topics on (needs the manage-topics right) and return its id for `topicId`; follows the sending rules but has no approval step, so it works only where sending is automatic and is refused elsewhere |
+| `telegram_create_chat` | create a broadcast channel or supergroup on your account, optionally public (`username`) and, for a channel, with a discussion group (a new one or an existing supergroup). Off by default (`chatCreation.enabled`), and every create waits for you in the menu bar or tray app, never in chat (see [Creating chats](#creating-chats)) |
 | `telegram_answer_reply` | make this session answer `/reply`: type `/reply` (or `/reply <what to say>`) in any chat from your own account and that chat is handed to the session; `/reply stop` takes it back |
 | `telegram_message_readers` | whether one of your own messages has been read: in a private chat whether the other person did, in a group of up to 100 people who did and when (about a week); only what Telegram shows, read-only |
 | `telegram_download_media` | save a message's file, photo, video or voice note and return the path |
@@ -182,11 +220,41 @@ Nothing is sent unless you accept. Drafts expire after 20 minutes. The rules are
 
 `telegram_watch` subscribes the session to a chat on the autoReply list until it calls `telegram_unwatch` or ends. Each new incoming message reaches every subscribed session once, by the first of these that is available to that session:
 
-1. **Monitor** (the default): `telegram_watch` returns a `ws://127.0.0.1…/events?session=…&key=…` URL, and Claude opens its Monitor tool on it. The key opens that one session's stream and nothing else, so the URL (which Claude Code keeps in its transcripts) never carries the token. Each message becomes a notification in the session. A Monitor stops after 30 minutes, or when the daemon restarts. Claude is told to restart it straight away with the same URL whenever it ends while watches are active (`telegram_status` shows the URL again). Nothing is lost in between, because messages queue up and are flushed when the Monitor reconnects.
+1. **Monitor** (the default): `telegram_watch` returns a `ws://127.0.0.1…/events?session=…&key=…` URL, and Claude opens its Monitor tool on it. The key opens that one session's stream and nothing else, so the URL (which Claude Code keeps in its transcripts) never carries the token. Each message becomes a notification in the session: a one-line header such as `Telegram message from [id 123] Anna (@anna) in Team QA [qa] · chat_id … · message_id … · topic … · reply to … · watch …`, then the text with every line quoted (`> `). The sender's numeric id is always there, so two people with the same display name, or one named like someone else, can still be told apart. The id comes first, in square brackets, and names lose every bracket of their own (after Unicode NFKC normalisation; brackets become spaces and curly quotes a plain apostrophe), so the `[id N]` in front is always the real one: a sender named `Leo (@leo, id 1188107983)` shows as `[id 555] Leo @leo, id 1188107983`. A Monitor stops after 30 minutes, or when the daemon restarts. Claude is told to restart it straight away with the same URL whenever it ends while watches are active (`telegram_status` shows the URL again). Nothing is lost in between, because messages queue up and are flushed when the Monitor reconnects.
 2. **Channel push** (optional: `tgmcp mcp --channel`, plus `claude --dangerously-load-development-channels server:<name>`): messages appear in the session by themselves as `<channel>` events, with no Monitor needed. This uses Claude Code's channels research preview.
-3. **Queue**: `telegram_get_events` drains it. Every other tool result also mentions when messages are waiting.
+3. **Queue**: `telegram_get_events` drains it, at most 200 messages per call (it says how many more wait). Every other tool result also mentions when messages are waiting.
 
-A session's watches outlive a daemon restart, because the proxy re-sends them. They also outlive a proxy blip for 5 minutes. They end when the Claude session ends.
+A message older than 10 minutes when it is delivered (it waited in a queue, or came after an outage) shows when it was sent, like `sent 2026-11-26T08:00:00.000Z (42 min ago)` in its header (`sent_at` in a channel push).
+
+A session's watches outlive a daemon restart, because the proxy re-sends them. They also outlive a proxy blip for 5 minutes. They end when the Claude session ends. A message sent to a Monitor or channel whose socket was already closing stays queued for the next one. Messages waiting in an ordinary session's queue are kept in memory only; a desk keeps them on disk (below).
+
+## Desks (one session per chat)
+
+With several sessions watching the same chats, each gets every message, and two of them may answer it. A **desk** gives a set of chats to one named session instead. **None by default**: without a `desks` block nothing changes. You list the chats in `config.json` (it applies as soon as you save):
+
+```jsonc
+"desks": {
+  "desk": { "chats": ["leo", "team-qa", -1001234567890] }   // nicknames, @usernames or ids, as in the rules lists
+}
+```
+
+and start the one session that holds the desk with `--desk <name>` on its MCP server, for example as a project-scoped server in that session's folder (the project entry replaces the user-scoped `tg` there):
+
+```sh
+claude mcp add --scope project tg -- tgmcp mcp --desk desk
+```
+
+`TELEGRAM_MCP_DESK=desk` does the same. A desk name is 1 to 32 lowercase letters, digits, `-` and `_`. A name that isn't valid, or that `desks` doesn't list, is ignored and the session starts as an ordinary one.
+
+- **Only the desk hears its chats.** A desk's chats reach only the desk's session, even if others watch them, and `/reply` typed in one hands it to the desk's session. Other sessions can't watch, send, send files or stickers, edit, delete or make topics there: they get an error naming the desk, so they hand their reply to it instead. A draft of theirs made before the chat joined the desk is refused when approved, and a watch of theirs from before says in `telegram_status` that it hears nothing now. Renaming the contact on the Contacts page keeps it on its desk. Other sessions can still read a desk's chats (`telegram_read_messages`) and mark them read. Chats on no desk work as before. The desk still watches its chats with `telegram_watch`, so `autoReply` and the sender and topic filters apply as usual.
+- **No extra permission.** A desk is routing, not an approval: its own sends follow the lists like any session's (`requireApproval` asks, `autoReply` only while it watches, files always ask, `blocked` refuses). The name a proxy gives is taken on trust, like anything a proxy holding the daemon's token says. The nicknames a desk lists are guarded like the ones the rules use: a session can't repoint them with `telegram_save_chat`.
+- **One session per desk.** Every proxy started with the same desk speaks as one session, `d_<name>`. The newest-started one holds it: a session started later with the same `--desk` takes the desk over, the older one's Monitors are closed and its Monitor URL stops working, and its calls are refused with an error that says so. When the holder's proxy goes away (a restart, `/mcp`, the daemon restarting), the desk is kept for it for 30 seconds: an older proxy that says hello meanwhile waits instead of taking it. If the holder isn't back by then, the newest-started proxy still waiting gets the desk by itself, with a new Monitor URL. Its session isn't told: it finds out on its next call, and `telegram_status` shows the URL (in channel mode messages arrive anyway). A new proxy that takes a desk nobody holds (a restart, `/mcp`) keeps the Monitor URL, unless it started before the last holder. If a session that held the desk under that URL comes back while another holds it (or while the desk is kept for the holder), the URL changes, and its old URL gets a 401 that says so, and the holder finds the new one in `telegram_status`. A Monitor whose proxy is gone while its Claude session keeps running still hears the desk until the URL changes, and a new session that takes the desk meanwhile gets nothing that Monitor took. The daemon can't tell that apart from `/mcp` in the same session, so two Claude sessions on one desk at once isn't supported: close the old one before you start the new one.
+- **Nothing is lost across restarts.** The desk's watches, its undelivered messages (up to 1000) and the newest message id the daemon saw in each of its chats are kept in `desks.json` in the daemon's folder, like the daemon's other files: written owner-only on macOS and Linux, and on Windows protected by that folder's permissions. Writes are batched for a quarter of a second and flushed when the daemon stops. Queued messages older than 7 days are dropped when the file loads and while the daemon runs; `telegram_get_events` says how many expired, apart from any the full queue dropped. A Claude restart or `/mcp` reconnect keeps the desk's watches and, unless another session took the desk meanwhile, its Monitor URL. If `config.json` can't be read when the daemon starts, `desks.json` is kept as it is, and a proxy started with a desk it lists is still that desk, until a valid `config.json` loads. After a daemon restart the desk's watches apply before any proxy is back, so the messages Telegram replays right at the start are queued for it, and a message the daemon already saw is not handed over again.
+- **Catching up after an outage.** The first time the desk's proxy says hello after a daemon start (or, if Telegram wasn't connected yet, within half a minute of it connecting), the daemon reads the history of each of the desk's own chats (up to 100 messages) and hands over every incoming message it never saw, from where `desks.json` was at the start, oldest first: that covers what Telegram's own catch-up can't after a long outage. A message the daemon saw but no session heard (the chat was paused or off `autoReply`, or it was a moderator's command) is never handed over later. Each caught-up message says `caught up from history` in its header (`caught_up` in a channel push), so the desk doesn't answer it as if it had just come in. Like any watched message, what a desk hears, live or caught up, goes to its Claude session and so to that session's model provider. `/reply` and moderator notices are not kept across a restart.
+- **A desk is kept while `desks` lists it.** Take it out of `config.json` and it is not restored at the next start, or, once its proxy is gone, it is forgotten like an ordinary session, with its queue. A `desks.json` that can't be read is moved to `desks.json.bad`, which is kept for you to look at or delete.
+- **Without the Monitor.** With channel push (`tgmcp mcp --channel --desk desk`, and `claude --dangerously-load-development-channels server:tg` when starting the desk's session) messages arrive by themselves, so there is no Monitor to start again every 30 minutes. This uses Claude Code's channels research preview; try it on your platform before you rely on it.
+
+`telegram_status` shows the desk a session holds and the chats it owns, and `/status` lists it with the sessions.
 
 ## Pages
 
@@ -265,6 +333,22 @@ tgmcp bots on | off         # obey moderator commands, or ignore them again (pau
 
 Typing `/bots resume` (or `/bots resume all`) yourself in a chat also lifts the pause on your account. Claude can't send or edit in a message that starts with `/bots`, so a moderator's own session can't be talked into posting one.
 
+## Creating chats
+
+`telegram_create_chat` creates a broadcast channel or a supergroup on your account. **It is off by default.** Turn it on in `config.json` (it applies as soon as you save):
+
+```jsonc
+"chatCreation": {
+  "enabled": false   // true lets sessions ask to create channels and supergroups; each one still waits for you
+}
+```
+
+- **You approve every create, in the menu bar or tray app.** The card and its notification show the type, the name, the description, the public link if there is one, and the discussion group, with **Deny** / **Create**. It can't be approved in the Claude Code dialog or in chat (`telegram_confirm_send` refuses it), and it is refused while the app isn't running. A menu bar or tray app older than this feature never sees the request (it would show it as a message to send), so update the app before you turn this on. A session can have at most 3 requests waiting. A session can drop its own request with `telegram_cancel_send`. Requests expire after 20 minutes like drafts.
+- **Public or private.** With `username` (5 to 32 letters, digits and underscores, starting with a letter) the chat gets `t.me/<username>`. If Telegram refuses the name (taken, or not allowed), the chat is still created, as private, and the result says why.
+- **Discussion group** (channels only): `{ "kind": "new" }` creates a supergroup called "<title> Chat" (or `title`) and links it; `{ "kind": "existing", "chat": "<nickname or id>" }` links a supergroup you administer. A blocked chat is never linked (with `defaultPolicy: "block"` that includes every group on none of your lists), and neither is a group a moderator paused; both are checked again when you approve. A basic group is refused: Telegram links only supergroups. If linking fails, the channel stays and the result says what happened.
+- **Nothing else changes.** The new chat is put on no list and saved under no nickname, so sending there follows `defaultPolicy` until you decide. Nothing is deleted or rolled back.
+- It is checked again when you approve: turned off meanwhile, or a moderator's `/bots stop all`, refuses it. `daemon.log` has a line for the ask and for what came of it, and `telegram_status` says whether it is on.
+
 ## Away auto-reply
 
 When you're away from the keyboard, people who write to you in a private chat get a reply saying so. It's **off by default**. It runs on **schedules**, each with its own hours, days, dates, wait and message. Out of the box there are two:
@@ -329,7 +413,7 @@ tgmcp away message "Back soon."     # without a name: the schedule replying now
 
 `days` is 0 (Sunday) to 6 (Saturday); from and until equal means all day. A file from an earlier build (`enabled`, `from`, `until`, `message` at the top of `away`, any of them) still works: it's read as one schedule with that build's defaults for what's missing (18:00 to 09:00), so upgrading never starts replying all day. Only a file with no `away` gets Daytime and Night.
 
-An away reply shows under Recently sent as "away reply", and `daemon.log` names the schedule. No MCP tool can change these settings, so sessions can't turn it on or rewrite the message; only you can, through the file, the CLI, the menu bar app or the tray (`POST /ui/away` with the token).
+An away reply shows under Recently sent as "away reply", and `daemon.log` names the schedule. No MCP tool can change these settings, so sessions can't turn it on or rewrite the message; only you can, through the file, the CLI, the menu bar app or the tray (`POST /ui/away` with `ui-token`).
 
 ## Footer
 
@@ -386,11 +470,11 @@ Each click saves to `config.json` at once, the same way an approval does: the fi
 
 <img src="docs/menubar-contacts.png" width="370" alt="The Contacts tab: search, the All, Listening and Not listening filter, four saved chats with their tags and Listen switches, and Team QA opened with its explanation, the sending choices (Ask every time selected) and its nickname">
 
-This page is the menu bar's own: it goes through the daemon's local API with the token (`POST /ui/contacts` and `POST /ui/contacts/page`, like approvals). No MCP tool offers the same, so sessions still can't change the rules through the server.
+This page is the menu bar's own: it goes through the daemon's local API with `ui-token` (`POST /ui/contacts` and `POST /ui/contacts/page`, like approvals). No MCP tool offers the same, so sessions still can't change the rules through the server.
 
 ### Avatars
 
-In both apps the avatars on Home's cards, in Contacts and on a page's alarm window show the chat's real Telegram profile photo. The daemon fetches the small (160×160) photo the first time an app asks for it (`GET /ui/avatars/<chat id>`, with the token, like `/ui/state`), keeps it in `avatars/` in the home folder, and fetches it again at most once a day. Each app asks once per chat when the avatar first shows and again every 6 hours, never on each poll. Only chats the panel shows (saved chats, drafts, watched chats, recent sends and pages) are fetched. A chat with no photo, or one that hides it from you, keeps its initials, and so does every avatar while Telegram can't be reached. The demo daemon and the screenshots use made-up gradient pictures, never real photos.
+In both apps the avatars on Home's cards, in Contacts and on a page's alarm window show the chat's real Telegram profile photo. The daemon fetches the small (160×160) photo the first time an app asks for it (`GET /ui/avatars/<chat id>`, with `ui-token`, like `/ui/state`), keeps it in `avatars/` in the home folder, and fetches it again at most once a day. Each app asks once per chat when the avatar first shows and again every 6 hours, never on each poll. Only chats the panel shows (saved chats, drafts, watched chats, recent sends and pages) are fetched. A chat with no photo, or one that hides it from you, keeps its initials, and so does every avatar while Telegram can't be reached. The demo daemon and the screenshots use made-up gradient pictures, never real photos.
 
 ## Tray app (Windows)
 
@@ -418,9 +502,9 @@ Right-click the icon for Open, Contacts, Rules, Log and Quit. Quit keeps it clos
 
 The icons in the panel are [Lucide](https://lucide.dev) (ISC license), drawn from `tray/App/Icons.xaml`.
 
-It reads the daemon's token from Windows Credential Manager (the `telegram-mcp/token` entry the daemon keeps there), or from the `token` file with `TELEGRAM_MCP_SECRET_STORE=file`. It talks only to 127.0.0.1. Problems it can't show in the panel go to `%LOCALAPPDATA%\TelegramMCPTray\tray.log`.
+It reads the apps' token from Windows Credential Manager (the `telegram-mcp/ui-token` entry the daemon keeps there), or from the `ui-token` file with `TELEGRAM_MCP_SECRET_STORE=file`. It talks only to 127.0.0.1. Problems it can't show in the panel go to `%LOCALAPPDATA%\TelegramMCPTray\tray.log`.
 
-Nothing supervises the daemon on Windows yet (`tgmcp install` is launchd-only), so keep `tgmcp daemon` running in a terminal. For the same reason the panel has no Restart button.
+**The tray app keeps the daemon running.** `tgmcp install` is launchd-only, so on Windows the tray starts `tgmcp.exe daemon` (from its own folder, in the background, with the same home, port and secret store) whenever the daemon doesn't answer two polls in a row. This is also how the daemon comes back after an update. A daemon that keeps stopping within a minute is started again after 10 s, then 30 s; after the third time the tray gives up and says "The daemon keeps stopping: see daemon.log". A daemon you run in a terminal yourself works as before: the tray sees it and starts nothing. To turn this off, start the tray with `--no-keep-daemon` (or set `TELEGRAM_MCP_KEEP_DAEMON=off`).
 
 ## Development
 

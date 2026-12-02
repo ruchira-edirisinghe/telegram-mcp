@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -65,9 +65,9 @@ function nextFrame(ws: WebSocket, ms = 5_000): Promise<string> {
   })
 }
 
-function openWs(url: string): Promise<WebSocket> {
+function openWs(url: string, headers?: Record<string, string>): Promise<WebSocket> {
   return new Promise((res, rej) => {
-    const ws = new WebSocket(url)
+    const ws = new WebSocket(url, headers ? { headers } : undefined)
     ws.onopen = () => res(ws)
     ws.onerror = () => rej(new Error(`could not open ${url}`))
   })
@@ -95,11 +95,28 @@ describe('proxy <-> daemon', () => {
     const client = await spawnProxy()
     const { tools } = await client.listTools()
     expect(tools.map(t => t.name)).toContain('telegram_send_message')
-    expect(tools).toHaveLength(24)
+    expect(tools).toHaveLength(25)
     const inst = client.getInstructions() ?? ''
     expect(inst).toContain('Be brief.')
     const s = await call(client, 'telegram_status')
     expect(s.text).toContain('Telegram: connected')
+    await client.close()
+  })
+
+  test('the proxy only forwards the listed tools, never the internal calls', async () => {
+    // Before any menu bar test: with no app polling, the draft below waits for confirm_send, not the app.
+    const client = await spawnProxy()
+    const draft = await call(client, 'telegram_send_message', { to: 'qa', text: 'QA please' })
+    const id = /Approval id: (\S+)/.exec(draft.text)?.[1]
+    expect(id).toBeDefined()
+    const sent = tg.sent.length
+    for (const name of ['__decide', '__await_approval', 'constructor', 'no_such_tool']) {
+      const r = await call(client, name, { approvalId: id, approve: true, remember: 'autoSend' })
+      expect(r.isError).toBe(true)
+      expect(r.text).toContain('Unknown tool')
+    }
+    expect(tg.sent.length).toBe(sent)
+    await call(client, 'telegram_cancel_send', { approvalId: id })
     await client.close()
   })
 
@@ -152,7 +169,7 @@ describe('proxy <-> daemon', () => {
     const no = await call(client, 'telegram_edit_message', { chat: 'qa', messageId: id, text: 'right link' })
     expect(no.text).toBe(`Declined in the Claude Code dialog: message #${id} in Team QA [qa] was not edited.`)
     expect(asked.at(-1)).toEqual({
-      message: `Edit this Telegram message?\n\nIn: Team QA [qa] (message #${id})\nAsking because this chat is on the requireApproval list.\n\nNow:\nwrong link${footer}\n\nNew:\nright link${footer}`,
+      message: `Edit this Telegram message?\n\nIn: Team QA [qa] (Team QA · id ${TEAM_QA.id} · group · forum), message #${id}\nAsking because this chat is on the requireApproval list.\n\nNow:\nwrong link${footer}\n\nNew:\nright link${footer}`,
       fields: [],
     })
 
@@ -163,7 +180,7 @@ describe('proxy <-> daemon', () => {
 
     const del = await call(client, 'telegram_delete_message', { chat: 'qa', messageId: id })
     expect(asked.at(-1)!.message).toBe(
-      `Delete this Telegram message for everyone?\n\nIn: Team QA [qa] (message #${id})\nAsking because this chat is on the requireApproval list.\n\nright link${footer}`,
+      `Delete this Telegram message for everyone?\n\nIn: Team QA [qa] (Team QA · id ${TEAM_QA.id} · group · forum), message #${id}\nAsking because this chat is on the requireApproval list.\n\nright link${footer}`,
     )
     expect(del.text).toBe(`Approved in the Claude Code dialog. Deleted message #${id} in Team QA [qa].`)
     expect(tg.deleted.at(-1)).toEqual({ chatId: TEAM_QA.id, messageId: id })
@@ -201,6 +218,50 @@ describe('proxy <-> daemon', () => {
     expect(ok.isError).toBe(false)
     expect(tg.sent.length).toBe(before + 1)
     await client.close()
+  })
+
+  test("a bridge posing as the session can't answer its dialog without the draft's key", async () => {
+    // Before the menu bar tests: no app is polling, so the draft is the dialog's to decide.
+    const before = tg.sent.length
+    const client = await spawnProxy()
+    const draft = await call(client, 'telegram_send_message', { to: 'qa', text: 'QA please' })
+    const id = /Approval id: (a_\w+)/.exec(draft.text)?.[1]
+    expect(id).toBeDefined()
+    // The session id is no secret: the Monitor URL carries it.
+    const watch = await call(client, 'telegram_watch', { chat: 'anna' })
+    const sid = new URL(/ws:\/\/\S+/.exec(watch.text)![0]).searchParams.get('session')!
+
+    const { DaemonClient } = await import('../src/mcp/daemon-client')
+    const intruder = new DaemonClient({
+      target: async () => ({ url: `ws://127.0.0.1:${port}/bridge`, token: daemon.token }),
+      sessionId: sid,
+      label: 'intruder',
+      channel: false,
+      log: silent,
+    })
+    intruder.start()
+    for (const dialogKey of [undefined, 'f'.repeat(64)]) {
+      const { result } = await intruder.call('__decide', { approvalId: id, dialogKey, approve: true, remember: 'autoSend' })
+      expect(result.isError).toBe(true)
+      expect(result.text).toContain('still waiting')
+    }
+    intruder.close()
+    expect(tg.sent.length).toBe(before)
+
+    await call(client, 'telegram_unwatch', { all: true })
+    expect((await call(client, 'telegram_cancel_send', { approvalId: id })).isError).toBe(false)
+    await client.close()
+  })
+
+  test('tgmcp call refuses the proxy\'s internal calls before reaching the daemon', () => {
+    for (const name of ['__decide', '__await_approval', '__anything']) {
+      const r = Bun.spawnSync({
+        cmd: [process.execPath, resolve(import.meta.dir, '../src/cli.ts'), 'call', name, '{"approvalId":"a_x","approve":true}'],
+        env: { ...(process.env as Record<string, string>), TELEGRAM_MCP_HOME: home, TELEGRAM_MCP_PORT: String(port) },
+      })
+      expect(r.exitCode).toBe(1)
+      expect(r.stderr.toString()).toContain('internal to the MCP proxy')
+    }
   })
 
   test('watch -> Monitor websocket gets each message; survives a daemon restart', async () => {
@@ -261,7 +322,7 @@ describe('proxy <-> daemon', () => {
     expect(w.text).toContain('<channel>')
     tg.emit(LEO.id, 'pushed!')
     await until(() => got.length > 0)
-    expect(got[0]!.content).toBe('pushed!')
+    expect(got[0]!.content).toBe('> pushed!')
     expect(got[0]!.meta).toMatchObject({ chat: 'leo', chat_id: String(LEO.id), from: 'Leo Perera' })
     await client.close()
   })
@@ -269,7 +330,7 @@ describe('proxy <-> daemon', () => {
   test('the session survives the daemon being down at first', async () => {
     await daemon.stop()
     const client = await spawnProxy()
-    expect((await client.listTools()).tools.length).toBe(24)
+    expect((await client.listTools()).tools.length).toBe(25)
     tg = new FakeTelegram().add(LEO, ANNA, TEAM_QA)
     daemon = await createDaemon({ paths, port, telegram: tg, log: silent })
     const s = await call(client, 'telegram_status')
@@ -301,7 +362,7 @@ describe('proxy <-> daemon', () => {
   })
 
   test('menu bar approvals: the tool call waits for the click', async () => {
-    const token = daemon.token
+    const token = daemon.uiToken
     const ui = (path: string, init?: RequestInit) =>
       fetch(`http://127.0.0.1:${port}${path}`, { ...init, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' } })
     // The menu bar app polls; that is what makes approvals go to it instead of the dialog.
@@ -336,9 +397,52 @@ describe('proxy <-> daemon', () => {
     await client.close()
   })
 
+  test('creating a chat: the call waits for the menu bar, then makes the channel and its group', async () => {
+    // A menu bar or tray app new enough to show new-chat cards says so on every request.
+    const headers = { authorization: `Bearer ${daemon.uiToken}`, 'content-type': 'application/json', 'x-tgmcp-features': 'create' }
+    const ui = (path: string, init?: RequestInit) => fetch(`http://127.0.0.1:${port}${path}`, { ...init, headers })
+    const oldApp = (path: string) => fetch(`http://127.0.0.1:${port}${path}`, { headers: { authorization: `Bearer ${daemon.uiToken}` } })
+    const original = readFileSync(paths.config, 'utf8')
+    writeFileSync(paths.config, JSON.stringify({ ...JSON.parse(original), chatCreation: { enabled: true } }))
+    const client = await spawnProxy()
+    try {
+      await until(async () => (await call(client, 'telegram_status')).text.includes('Creating chats: on'))
+      await ui('/ui/state')
+      const pending = call(client, 'telegram_create_chat', {
+        type: 'channel',
+        title: 'Acme News',
+        username: 'acme_news',
+        discussion: { kind: 'new' },
+      })
+      let card: { id: string; action: string; to: string; text: string } | undefined
+      await until(async () => {
+        const s = (await (await ui('/ui/state')).json()) as { approvals: { id: string; action: string; to: string; text: string }[] }
+        card = s.approvals.find(a => a.action === 'create')
+        return card !== undefined
+      })
+      const seenByOldApp = (await (await oldApp('/ui/state')).json()) as { approvals: { action: string }[] }
+      expect(seenByOldApp.approvals.some(a => a.action === 'create')).toBe(false)
+      expect(card!.text).toContain('t.me/acme_news')
+      expect(card!.text).toContain('Acme News Chat')
+      expect(tg.created).toHaveLength(0)
+      const res = await ui(`/ui/approvals/${card!.id}`, { method: 'POST', body: JSON.stringify({ decision: 'approve' }) })
+      expect(res.status).toBe(200)
+      const out = await pending
+      expect(out.isError).toBe(false)
+      expect(out.text).toContain('Created channel "Acme News"')
+      expect(out.text).toContain('https://t.me/acme_news')
+      expect(tg.created.map(c => c.type)).toEqual(['channel', 'supergroup'])
+      expect(tg.links).toHaveLength(1)
+    } finally {
+      writeFileSync(paths.config, original)
+      await until(async () => (await call(client, 'telegram_status')).text.includes('Creating chats: off'))
+      await client.close()
+    }
+  })
+
   test('menu bar contacts: edits over http change what a session may do', async () => {
     const ui = (path: string, init?: RequestInit) =>
-      fetch(`http://127.0.0.1:${port}${path}`, { ...init, headers: { authorization: `Bearer ${daemon.token}`, 'content-type': 'application/json' } })
+      fetch(`http://127.0.0.1:${port}${path}`, { ...init, headers: { authorization: `Bearer ${daemon.uiToken}`, 'content-type': 'application/json' } })
     const edit = (body: object) => ui('/ui/contacts', { method: 'POST', body: JSON.stringify(body) })
     const contact = async (nick: string) =>
       ((await (await ui('/ui/state')).json()) as { contacts: { nickname: string; sendMode: string; autoReply: boolean }[] }).contacts.find(
@@ -370,8 +474,8 @@ describe('proxy <-> daemon', () => {
   })
 
   test('a Monitor can connect before its proxy (right after a daemon restart)', async () => {
-    const url = `ws://127.0.0.1:${port}/events?session=s_early123&token=${daemon.token}`
-    const ws = await openWs(url)
+    const url = `ws://127.0.0.1:${port}/events?session=s_early123`
+    const ws = await openWs(url, { authorization: `Bearer ${daemon.token}` })
     expect(daemon.hub.has('s_early123')).toBe(true)
     ws.close()
   })
@@ -392,6 +496,19 @@ describe('proxy <-> daemon', () => {
     expect(status.status).toBe(401)
     await call(client, 'telegram_unwatch', { all: true })
     await client.close()
+  })
+
+  test('the token is only taken from the Authorization header, never from the URL', async () => {
+    const t = daemon.token
+    await expect(openWs(`ws://127.0.0.1:${port}/bridge?token=${t}`)).rejects.toThrow()
+    await expect(openWs(`ws://127.0.0.1:${port}/events?session=s_query123&token=${t}`)).rejects.toThrow()
+    expect((await fetch(`http://127.0.0.1:${port}/status?token=${t}`)).status).toBe(401)
+    expect((await fetch(`http://127.0.0.1:${port}/ui/state?token=${t}`)).status).toBe(401)
+    expect((await fetch(`http://127.0.0.1:${port}/ui/state?token=${daemon.uiToken}`)).status).toBe(401)
+    // The same token in the header works.
+    const ws = await openWs(`ws://127.0.0.1:${port}/bridge`, { authorization: `Bearer ${t}` })
+    ws.close()
+    expect((await fetch(`http://127.0.0.1:${port}/status`, { headers: { authorization: `Bearer ${t}` } })).status).toBe(200)
   })
 
   test('rejects requests without the token', async () => {

@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline/promises'
 import { ensureHome } from './shared/files'
 import { getPaths, getPort } from './shared/paths'
-import { FileSecretStore, loadCredentials, openSecretStore, readToken, saveCredentials } from './shared/secrets'
+import { FileSecretStore, loadCredentials, openSecretStore, readToken, readUiToken, saveCredentials } from './shared/secrets'
 import { ConfigStore, type Config } from './shared/config'
 import { applyAwayPatch, awaySummary, firstName, parseAwayArgs, renderAwayMessage, scheduleSummary } from './shared/away'
 import { readDaemonReply } from './shared/daemon-reply'
@@ -33,14 +33,23 @@ const HELP = `tgmcp ${VERSION}: always-on Telegram daemon + per-session MCP brid
   tgmcp call <tool> [json]   call a tool as a one-off session, e.g. tgmcp call telegram_get_rules
   tgmcp mcp-add       print the command that registers the MCP server with Claude Code
   tgmcp daemon        run the daemon in the foreground
-  tgmcp mcp [--channel]  stdio MCP server (Claude Code starts this, one per session)
+  tgmcp mcp [--channel] [--desk <name>]  stdio MCP server (Claude Code starts this, one per session);
+                         --desk makes this session hold that desk (config.json "desks")
+  tgmcp update        install the latest release (asks first): tgmcp and the menu bar or tray app together
+  tgmcp update --check   only say whether a newer release is out
   tgmcp version       print the version
 
 Files live in ${getPaths().home} (override with TELEGRAM_MCP_HOME). Port ${getPort()} (TELEGRAM_MCP_PORT).
 Secrets (login key, API token, api_hash) live in the OS keystore; TELEGRAM_MCP_SECRET_STORE=file keeps them in files.`
 
-async function daemonFetch(path: string, init?: RequestInit, timeoutMs = 3_000): Promise<Response> {
-  const token = await readToken(openSecretStore(getPaths()))
+/**
+ * A call to the daemon's local API from a command a person runs. `auth` picks the token: "ui" for
+ * /ui/* and /admin/* (the menu bar and tray apps' token), "bridge" for /status. The daemon refuses
+ * each one on the other's routes.
+ */
+async function daemonFetch(auth: 'ui' | 'bridge', path: string, init?: RequestInit, timeoutMs = 3_000): Promise<Response> {
+  const secrets = openSecretStore(getPaths())
+  const token = await (auth === 'ui' ? readUiToken(secrets) : readToken(secrets))
   return fetch(`http://127.0.0.1:${getPort()}${path}`, {
     ...init,
     headers: { ...(init?.headers ?? {}), authorization: `Bearer ${token ?? ''}` },
@@ -54,7 +63,7 @@ async function daemonFetch(path: string, init?: RequestInit, timeoutMs = 3_000):
  */
 async function awayName(): Promise<string | null> {
   try {
-    const res = await daemonFetch('/ui/state')
+    const res = await daemonFetch('ui', '/ui/state')
     if (res.ok) {
       const body = (await res.json()) as { telegram?: { me?: { name?: unknown } | null } }
       const me = body.telegram?.me
@@ -142,7 +151,7 @@ async function bots(args: string[]) {
       return
     }
     try {
-      const res = await daemonFetch('/ui/bots/resume', {
+      const res = await daemonFetch('ui', '/ui/bots/resume', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(arg === undefined ? {} : { chatId: Number(arg) }),
@@ -166,7 +175,7 @@ async function bots(args: string[]) {
   console.log(`"/bots stop" lasts ${m.defaultMinutes} min unless they say (at most ${m.maxMinutes} min).`)
   try {
     // /status, not /ui/state: reading that one counts as the menu bar being open.
-    const res = await daemonFetch('/status')
+    const res = await daemonFetch('bridge', '/status')
     if (!res.ok) return
     const st = (await res.json()) as { moderation?: { appliesHere: boolean; pauses: { chatId: number | null; chatLabel: string; until: string; byName: string; by: number }[] } }
     if (!st.moderation) return
@@ -232,10 +241,14 @@ async function status() {
     pid: number
     startedAt: string
     telegram: { phase: string; me: { name: string; username: string | null; id: number } | null; reconnects: number; lastError: string | null; since: number }
-    config: { path: string; error: string | null }
+    config: { path: string; error: string | null; writesRefused?: boolean }
+    files?: { protectedDirWarnings: string[] }
     secrets?: { kind: string; where: string }
     menubar: boolean
     sessions: { id: string; label: string; connected: boolean; channel: boolean; monitors: number; watches: number; pending: number }[]
+    /** From a daemon with the updater (1.3.0 on). */
+    update?: { current: string; latest: { version: string } | null }
+    app?: { kind: string; version: string } | null
   }
   const paths = getPaths()
   try {
@@ -251,7 +264,7 @@ async function status() {
     return
   }
   try {
-    const res = await daemonFetch('/status')
+    const res = await daemonFetch('bridge', '/status')
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     body = (await res.json()) as typeof body
   } catch (e) {
@@ -265,11 +278,18 @@ async function status() {
     `telegram: ${t.phase}${t.me ? ` as ${t.me.name}${t.me.username ? ` (@${t.me.username})` : ''}` : ''}, ${t.reconnects} reconnects${t.lastError && t.phase !== 'connected' ? `\n  last error: ${t.lastError}` : ''}`,
   )
   console.log(`config: ${body.config.path}${body.config.error ? `\n  ${body.config.error}` : ''}`)
+  if (body.config.writesRefused) {
+    console.log('  writes: REFUSED until config.json is valid (nothing is sent, edited, deleted or created)')
+    process.exitCode = 1
+  }
+  for (const w of body.files?.protectedDirWarnings ?? []) console.log(`  files.protectedDirs warning: ${w}`)
   if (body.secrets && body.secrets.kind !== openSecretStore(paths).kind) {
     console.log(`  the daemon keeps its secrets in ${body.secrets.where}: restart it (tgmcp install) so both agree`)
   }
   const ui = process.platform === 'win32' ? 'tray app' : 'menu bar app'
   console.log(`${ui}: ${body.menubar ? 'connected (approvals go there)' : 'not running (approvals use the Claude Code dialog)'}`)
+  const { updateStatusLines } = await import('./update/cli')
+  for (const line of updateStatusLines(body.update, body.app ?? null, process.platform)) console.log(line)
   console.log(`sessions: ${body.sessions.length}`)
   for (const s of body.sessions) {
     console.log(
@@ -286,7 +306,7 @@ async function login(askCredentials: boolean) {
   // once can get the session killed by Telegram.
   let connectedAs: string | null = null
   try {
-    const res = await daemonFetch('/status')
+    const res = await daemonFetch('bridge', '/status')
     const body = (await res.json()) as { telegram: { phase: string; me: { name: string } | null } }
     if (body.telegram.phase === 'connected') connectedAs = body.telegram.me?.name ?? 'your account'
   } catch {}
@@ -327,7 +347,7 @@ async function login(askCredentials: boolean) {
   ensureHome(paths) // tighten the new session files to 0600
 
   try {
-    await daemonFetch('/admin/reconnect', { method: 'POST' })
+    await daemonFetch('ui', '/admin/reconnect', { method: 'POST' })
     console.log('Told the daemon to connect. Check with `tgmcp status`.')
   } catch {
     console.log('The daemon is not running. Start it with `tgmcp install`.')
@@ -354,7 +374,7 @@ async function pageSetup() {
 
 async function pageTest() {
   // The daemon answers once the bot has tried the phone, which can take its full 10 s timeout.
-  const res = await daemonFetch('/ui/pages/test', { method: 'POST' }, 15_000)
+  const res = await daemonFetch('ui', '/ui/pages/test', { method: 'POST' }, 15_000)
   const body = await readDaemonReply(res)
   console.log(body.text)
   if (!body.ok) process.exitCode = 1
@@ -380,7 +400,14 @@ switch (cmd) {
   }
   case 'mcp': {
     const { runProxy } = await import('./mcp/proxy')
-    await runProxy({ channel: rest.includes('--channel') || process.env.TELEGRAM_MCP_CHANNEL === '1' })
+    const { deskName } = await import('./shared/desks')
+    // --desk <name> (or TELEGRAM_MCP_DESK): this session holds that desk. A name that isn't valid is ignored.
+    const at = rest.indexOf('--desk')
+    const asked = at >= 0 ? rest[at + 1] : process.env.TELEGRAM_MCP_DESK
+    const desk = deskName(asked)
+    if (at >= 0 && asked === undefined) process.stderr.write('[telegram-mcp] --desk needs a name; starting as an ordinary session\n')
+    else if (asked !== undefined && !desk) process.stderr.write(`[telegram-mcp] ignoring desk name "${asked}": use 1 to 32 lowercase letters, digits, - and _\n`)
+    await runProxy({ channel: rest.includes('--channel') || process.env.TELEGRAM_MCP_CHANNEL === '1', desk })
     break
   }
   case 'install': {
@@ -426,13 +453,18 @@ switch (cmd) {
       console.log('usage: tgmcp call <tool> [json-args]')
       process.exit(1)
     }
+    // __decide, __await_approval and the like are the proxy's own calls (its dialog's answer), never a tool.
+    if (tool.startsWith('__')) {
+      console.error(`tgmcp call runs tools only; ${tool} is internal to the MCP proxy.`)
+      process.exit(1)
+    }
     const { DaemonClient } = await import('./mcp/daemon-client')
     const { newId } = await import('./daemon/sessions')
     const secrets = openSecretStore(getPaths())
     const client = new DaemonClient({
-      url: async () => {
+      target: async () => {
         const token = await readToken(secrets)
-        return token ? `ws://127.0.0.1:${getPort()}/bridge?token=${token}` : null
+        return token ? { url: `ws://127.0.0.1:${getPort()}/bridge`, token } : null
       },
       sessionId: newId('s_'),
       label: 'tgmcp call',
@@ -495,6 +527,30 @@ switch (cmd) {
   case 'mcp-add':
     mcpAdd()
     break
+  case 'update': {
+    const { updateCommand } = await import('./update/cli')
+    process.exitCode = await updateCommand(rest, {
+      isTTY: process.stdin.isTTY === true && process.stdout.isTTY === true,
+      ask: async q => {
+        process.stdout.write(q)
+        for await (const line of console) return line
+        return ''
+      },
+      out: l => console.log(l),
+      pendingDrafts: async () => {
+        try {
+          const res = await daemonFetch('bridge', '/status')
+          if (!res.ok) return null
+          const n = ((await res.json()) as { approvalsWaiting?: unknown }).approvalsWaiting
+          return typeof n === 'number' ? n : null
+        } catch {
+          return null
+        }
+      },
+    })
+    // A detached update must not keep the process alive on a stray handle.
+    process.exit()
+  }
   case 'version':
   case '--version':
   case '-v':

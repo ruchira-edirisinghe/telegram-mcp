@@ -1,14 +1,18 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, watch, writeFileSync, type FSWatcher } from 'node:fs'
-import { basename, dirname } from 'node:path'
+import { basename, dirname, isAbsolute } from 'node:path'
 import { z } from 'zod'
 import { AwaySchema, DEFAULT_SCHEDULES } from './away'
-import { DEFAULT_FOOTER } from './footer'
+import { DESK_NAME_RE } from './desks'
+import { BIDI, CONTROL, DEFAULT_FOOTER } from './footer'
+import { fieldName } from './text'
 import { DEFAULT_MODERATORS } from './moderation'
 
 /**
  * The rules file. Humans edit it by hand; Claude sessions can only change `chats`
  * (through the daemon), never `rules`, `footer` or `guides`. `away` (the away auto-reply schedules)
  * and `moderation` (moderator commands) are changed only by hand, by the CLI or by the tray, never by a session.
+ * The same goes for `chatCreation` (whether sessions may ask to create channels and supergroups),
+ * `files` (extra folders whose files are never sent) and `desks` (which session owns which chats).
  */
 
 const ChatRefSchema = z.union([z.string().min(1), z.number().int()])
@@ -78,6 +82,62 @@ const ModerationSchema = z.looseObject({
 })
 export type ModerationConfig = z.infer<typeof ModerationSchema>
 
+/**
+ * telegram_create_chat: a session may ask to create a channel or supergroup on this account. Off by
+ * default. Even when on, every create waits for the user's yes in the menu bar or tray app, and a new
+ * chat is put on no list and saved under no nickname.
+ */
+const ChatCreationSchema = z.looseObject({
+  /** Off unless the owner turns it on by hand: a session can't create chats by default. */
+  enabled: z.boolean().default(false),
+})
+export type ChatCreationConfig = z.infer<typeof ChatCreationSchema>
+
+/**
+ * The daemon's own look for a newer release. `check: false` turns off every automatic one; an explicit
+ * check from the app or `tgmcp update --check` still works. Only the owner sets it, by hand (the daemon
+ * isn't started from a shell, so an environment variable wouldn't reach it); no tool changes it.
+ */
+const UpdatesSchema = z.looseObject({
+  check: z.boolean().default(true),
+})
+export type UpdatesConfig = z.infer<typeof UpdatesSchema>
+
+/** "~", "~/x" or "~\\x" (the home folder and what is under it), or an absolute path. */
+function isProtectedDir(p: string): boolean {
+  return p === '~' || /^~[\\/]/.test(p) || isAbsolute(p)
+}
+
+/** Local files a session may ask to send (telegram_send_file). */
+const FilesSchema = z.looseObject({
+  /**
+   * Folders whose files are never sent, on top of the built-in credential folders (~/.ssh and the
+   * like): absolute, or starting with ~. Matched after resolving links, and whatever the letter case
+   * on Windows and macOS. Only the owner sets it, by hand; no tool changes it.
+   */
+  protectedDirs: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .refine(p => !CONTROL.test(p) && !/[\n\r\u2028\u2029]/.test(p), 'a folder cannot contain control characters or line breaks')
+        .refine(isProtectedDir, 'give an absolute folder, or one starting with ~ (like "~/work/secrets")'),
+    )
+    .default([]),
+})
+export type FilesConfig = z.infer<typeof FilesSchema>
+
+/**
+ * One desk: the chats only the session holding it hears and sends to (see shared/desks.ts). A chat
+ * on no desk works as before. Only the owner sets desks, by hand; no tool changes them.
+ */
+const DeskSchema = z.looseObject({
+  /** Nicknames, @usernames or marked ids, as in the rules lists. A chat on two desks belongs to the first. */
+  chats: z.array(ChatRefSchema).default([]),
+})
+export type DeskConfig = z.infer<typeof DeskSchema>
+
 export const ConfigSchema = z.looseObject({
   guides: z.array(z.string()).default([]),
   footer: z.string().default(''),
@@ -90,6 +150,13 @@ export const ConfigSchema = z.looseObject({
   paging: PagingSchema.prefault({}),
   away: AwaySchema.prefault({}),
   moderation: ModerationSchema.prefault({}),
+  chatCreation: ChatCreationSchema.prefault({}),
+  files: FilesSchema.prefault({}),
+  updates: UpdatesSchema.prefault({}),
+  /** Off (empty) by default: no chat has a desk, and every session hears what it watches. */
+  desks: z
+    .record(z.string().regex(DESK_NAME_RE, 'a desk name is 1 to 32 lowercase letters, digits, - and _'), DeskSchema)
+    .default({}),
 })
 export type Config = z.infer<typeof ConfigSchema>
 export type RuleList = 'blocked' | 'requireApproval' | 'autoSend' | 'autoReply'
@@ -107,6 +174,8 @@ export const DEFAULT_CONFIG_TEXT = `${JSON.stringify(
     chats: {},
     away: { enabled: false, quietMinutes: 30, schedules: DEFAULT_SCHEDULES },
     moderation: { enabled: false, moderators: DEFAULT_MODERATORS, defaultMinutes: 60, maxMinutes: 1440 },
+    chatCreation: { enabled: false },
+    updates: { check: true },
   },
   null,
   2,
@@ -135,6 +204,9 @@ export function normalizeUsername(name: string): string {
 export function validateNickname(name: string): string | null {
   const n = normalizeNickname(name)
   if (n === '') return 'A nickname cannot be empty.'
+  // Nicknames are shown on approval cards and in results, so none may break or flip the line it's on.
+  if (CONTROL.test(name) || /[\n\u2028\u2029]/.test(name)) return 'A nickname cannot contain control characters or line breaks.'
+  if (BIDI.test(name)) return 'A nickname cannot contain text direction marks.'
   if (n.startsWith('@')) return 'A nickname cannot start with @ (that reads as a username).'
   if (/^-?\d+$/.test(n)) return 'A nickname cannot be only digits (that reads as a chat id).'
   if (['me', 'self', 'saved'].includes(n)) return `"${n}" is reserved for your own Saved Messages.`
@@ -151,8 +223,8 @@ export type Resolved =
   | { kind: 'unknown'; query: string; suggestions: string[] }
 
 function describeEntry(nickname: string, e: ChatEntry): string {
-  const bits = [e.name, e.username ? `@${e.username}` : null].filter(Boolean)
-  return bits.length ? `${nickname} (${bits.join(', ')})` : nickname
+  const bits = [e.name ? fieldName(e.name) : null, e.username ? `@${e.username}` : null].filter(Boolean)
+  return bits.length ? `${fieldName(nickname)} (${bits.join(', ')})` : fieldName(nickname)
 }
 
 /**
@@ -203,15 +275,23 @@ function byId(config: Config, id: number): Resolved {
 }
 
 /**
- * Every rules list that mentions this name as a plain string ref (nickname/alias), and "away.skip"
- * when that list does: a name there decides who never gets an away reply, so it is guarded the same way.
+ * Every rules list that mentions this name as a plain string ref (nickname/alias), "away.skip" when
+ * that list does (a name there decides who never gets an away reply), and "desks.<name>" for each desk
+ * that does (a name there decides which session owns the chat): all are guarded the same way.
  */
-export function rulesMentioning(config: Config, name: string): (RuleList | 'away.skip')[] {
+export function rulesMentioning(config: Config, name: string): (RuleList | 'away.skip' | `desks.${string}`)[] {
   const n = normalizeNickname(name)
   const named = (refs: readonly ChatRef[]) => refs.some(ref => typeof ref === 'string' && normalizeNickname(ref) === n)
-  const lists: (RuleList | 'away.skip')[] = RULE_LISTS.filter(list => named(config.rules[list]))
+  const lists: (RuleList | 'away.skip' | `desks.${string}`)[] = RULE_LISTS.filter(list => named(config.rules[list]))
   if (named(config.away.skip)) lists.push('away.skip')
+  for (const [desk, d] of Object.entries(config.desks)) if (named(d.chats)) lists.push(`desks.${desk}`)
   return lists
+}
+
+/** The desk that owns this chat, or null. Matches the marked id exactly, like the allow lists. */
+export function deskOf(config: Config, chat: ChatKey): string | null {
+  for (const [desk, d] of Object.entries(config.desks)) if (inRefs(config, d.chats, chat)) return desk
+  return null
 }
 
 /** A name no other chat, alias or rule uses yet. */
@@ -284,6 +364,8 @@ function writeAtomic(path: string, text: string) {
 export class ConfigStore {
   #config: Config
   #error: string | null = null
+  /** Set while no valid config.json has loaded since start: the daemon then refuses every write. */
+  #unloaded: string | null = null
   #watcher: FSWatcher | null = null
   #timer: ReturnType<typeof setTimeout> | null = null
   readonly path: string
@@ -291,7 +373,10 @@ export class ConfigStore {
   constructor(path: string, private readonly log: (msg: string) => void = () => {}) {
     this.path = path
     if (!existsSync(path)) writeAtomic(path, DEFAULT_CONFIG_TEXT)
-    this.#config = ConfigSchema.parse({})
+    // Nothing loaded yet. Until a valid file does, nothing is sent (see writesRefused); these defaults
+    // only fill the gap, and block anything off the lists in case a path forgets to check.
+    this.#config = ConfigSchema.parse({ defaultPolicy: 'block' })
+    this.#unloaded = 'config.json has not loaded yet'
     this.reload()
   }
 
@@ -303,14 +388,38 @@ export class ConfigStore {
     return this.#error
   }
 
+  /**
+   * Why nothing may be sent, edited, deleted or created, or null. Set when config.json was invalid at
+   * start: the rules that should apply are unknown, so the daemon fails closed until a valid file loads.
+   * A bad edit after a good start keeps the last good config instead, and this stays null.
+   */
+  writesRefused(): string | null {
+    return this.#unloaded
+  }
+
   reload(): void {
     try {
       this.#config = parseConfig(readFileSync(this.path, 'utf8'))
       this.#error = null
+      this.#loaded()
     } catch (e) {
-      this.#error = `config.json is invalid, still using the previous version: ${e instanceof Error ? e.message : e}`
+      const why = e instanceof Error ? e.message : String(e)
+      if (this.#unloaded) {
+        this.#unloaded = `config.json is invalid, so every send, edit, delete and create is refused until it is fixed: ${why}`
+        this.#error = this.#unloaded
+      } else {
+        this.#error = `config.json is invalid, still using the previous version: ${why}`
+      }
       this.log(this.#error)
     }
+  }
+
+  #loaded(): void {
+    if (!this.#unloaded) return
+    const was = this.#unloaded
+    this.#unloaded = null
+    // Only worth a line when it was refusing; a normal start loads straight away.
+    if (was !== 'config.json has not loaded yet') this.log('config.json is valid again: sends, edits, deletes and creates are allowed')
   }
 
   /** Re-reads the file first so a hand edit made a moment ago isn't overwritten. */
@@ -321,6 +430,7 @@ export class ConfigStore {
     writeAtomic(this.path, `${JSON.stringify(checked, null, 2)}\n`)
     this.#config = checked
     this.#error = null
+    this.#loaded()
     return checked
   }
 

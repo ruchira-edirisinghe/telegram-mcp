@@ -5,8 +5,8 @@
 // the chats you last sent to (click one to see what was sent). Contacts: every saved chat with its
 // Listen switch on the row, a filter, and its sending rule, paging and nickname in config.json.
 // Away: the away auto-reply, on or off, its hours, quiet minutes and message.
-// Talks only to the local daemon on 127.0.0.1, authenticated with the token the daemon keeps in
-// the login Keychain (service "telegram-mcp"; a file instead with TELEGRAM_MCP_SECRET_STORE=file).
+// Talks only to the local daemon on 127.0.0.1, authenticated with the apps' own token ("ui-token") the
+// daemon keeps in the login Keychain (service "telegram-mcp"; a file instead with TELEGRAM_MCP_SECRET_STORE=file).
 
 import AppKit
 import AVFoundation
@@ -50,7 +50,7 @@ struct UiSession: Decodable, Identifiable {
 
 struct UiApproval: Decodable, Identifiable {
     let id: String
-    /// "send", "edit" or "delete". Nil from a daemon older than edit and delete approvals: a send.
+    /// "send", "edit", "delete" or "create". Nil from a daemon older than edit and delete approvals: a send.
     let action: String?
     /// The message an edit or delete is for.
     let messageId: Int?
@@ -71,6 +71,8 @@ struct UiApproval: Decodable, Identifiable {
 
     var isEdit: Bool { action == "edit" }
     var isDelete: Bool { action == "delete" }
+    /// A new channel or supergroup (telegram_create_chat): `to` names it, `text` describes it. Only the user can approve it.
+    var isCreate: Bool { action == "create" }
     /// "message #123", for an edit or delete.
     var messageLabel: String { messageId.map { "message #\($0)" } ?? "a message" }
 }
@@ -161,6 +163,48 @@ struct UiAway: Decodable, Equatable {
     let preview: String
 }
 
+/// A release newer than the daemon (UpdateView.latest in src/update/checker.ts).
+struct UiRelease: Decodable, Equatable {
+    let version: String
+    let notesUrl: String
+    let publishedAt: String
+}
+
+/// An update running or just finished (update.json). phase: checking … restarting, done, failed.
+struct UiUpdateProgress: Decodable, Equatable {
+    let from: String
+    let to: String
+    let phase: String
+    let message: String
+    let shown: Bool
+    /// When that update started: two attempts that end the same way are still two.
+    let startedAt: String?
+    var finished: Bool { phase == "done" || phase == "failed" }
+}
+
+/// The daemon's update check. Missing from a daemon older than the updater.
+struct UiUpdate: Decodable, Equatable {
+    let current: String
+    let releaseBuild: Bool
+    let latest: UiRelease?
+    let checkedAt: String?
+    let announce: Bool
+    let progress: UiUpdateProgress?
+    var running: Bool { progress.map { !$0.finished } ?? false }
+    /// The panel's update line: the progress while one runs, else the newer release.
+    var banner: String? {
+        if let p = progress, !p.finished { return p.message }
+        return latest.map { "tgmcp \($0.version) is out" }
+    }
+}
+
+/// The app as the daemon last saw it.
+struct UiAppSeen: Decodable, Equatable {
+    let kind: String
+    let version: String
+    let seenAt: String
+}
+
 struct UiState: Decodable {
     let telegram: TelegramState
     let configError: String?
@@ -175,6 +219,9 @@ struct UiState: Decodable {
     let pages: [UiPage]?
     /// Missing from a daemon older than this app; the Away page then asks for a restart.
     let away: UiAway?
+    /// Missing from a daemon older than the updater.
+    let update: UiUpdate?
+    let app: UiAppSeen?
 }
 
 /// The chats you last sent to, newest first, each with the messages sent there.
@@ -186,9 +233,12 @@ struct RecentChat: Identifiable {
 
 // MARK: - Talking to the daemon
 
-/// Reads the daemon's token. Mirrors src/shared/secrets.ts: service "telegram-mcp", account
-/// "token" for the default home and "token@<home>" for any other TELEGRAM_MCP_HOME.
+/// Reads the menu bar and tray apps' token (not the sessions' "token", which the daemon refuses on
+/// /ui/*). Mirrors src/shared/secrets.ts: service "telegram-mcp", account "ui-token" for the default
+/// home and "ui-token@<home>" for any other TELEGRAM_MCP_HOME.
 enum TokenSource {
+    static let name = "ui-token"
+
     struct Result: Sendable {
         let token: String?
         let status: OSStatus
@@ -200,13 +250,13 @@ enum TokenSource {
 
     static func account(home: URL) -> String {
         let defaultHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/telegram-mcp")
-        return home.path == defaultHome.path ? "token" : "token@\(home.path)"
+        return home.path == defaultHome.path ? name : "\(name)@\(home.path)"
     }
 
     /// Blocks while macOS asks "allow access?" the first time, so call it off the main thread.
     static func read(home: URL) -> Result {
         if usesFile {
-            let t = (try? String(contentsOf: home.appendingPathComponent("token"), encoding: .utf8))?
+            let t = (try? String(contentsOf: home.appendingPathComponent(name), encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return Result(token: t?.isEmpty == false ? t : nil, status: t == nil ? errSecItemNotFound : errSecSuccess)
         }
@@ -257,6 +307,8 @@ final class Store: ObservableObject {
     private let alarm = PageAlarm()
 
     static let olderContacts = "The daemon is older than this app. Restart it (Restart, below) to edit contacts."
+    /// This app's version, as the daemon is told it (X-Tgmcp-App): the daemon and the app update together.
+    static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
 
     let home: URL
     let port: Int
@@ -309,6 +361,10 @@ final class Store: ObservableObject {
         var req = URLRequest(url: url, timeoutInterval: 4)
         req.httpMethod = method
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        // The newer approval kinds this app shows as such (UI_FEATURES_HEADER in src/shared/protocol.ts):
+        // without it the daemon keeps new-chat requests from it, since it would show one as a send.
+        req.setValue("create", forHTTPHeaderField: "X-Tgmcp-Features")
+        req.setValue("menubar/\(Store.appVersion)", forHTTPHeaderField: "X-Tgmcp-App")
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -326,9 +382,11 @@ final class Store: ObservableObject {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode
             guard code == 200 else {
-                if code == 401 { token = nil } // the token changed: read it again next time
+                if code == 401 || code == 403 { token = nil } // the token changed: read it again next time
                 reachable = false
-                problem = "The daemon refused the request (token mismatch?)."
+                problem = code == 403
+                    ? "The daemon refused this app's token. Update the daemon and this app together (tgmcp menubar)."
+                    : "The daemon refused the request (token mismatch?)."
                 return
             }
             let next = try JSONDecoder().decode(UiState.self, from: data)
@@ -337,6 +395,7 @@ final class Store: ObservableObject {
             problem = nil
             notifyNewApprovals(next.approvals)
             showPages(next.pages ?? [])
+            noticeUpdate(next.update)
         } catch {
             reachable = false
             problem = "The daemon is not running. It restarts by itself; or run tgmcp install."
@@ -594,6 +653,10 @@ final class Store: ObservableObject {
                 content.title = "Delete this Telegram message for everyone?"
                 content.subtitle = "\(a.messageLabel) in \(a.to)"
                 content.categoryIdentifier = "APPROVAL_DELETE"
+            } else if a.isCreate {
+                content.title = "Create this Telegram chat?"
+                content.subtitle = "\(a.to) (\(a.detail))"
+                content.categoryIdentifier = "APPROVAL_CREATE"
             }
             content.userInfo = ["approvalId": a.id]
             content.sound = .default
@@ -676,6 +739,96 @@ final class Store: ObservableObject {
         NSWorkspace.shared.open(home.appendingPathComponent(name))
     }
 
+    // MARK: Updates
+
+    private var announced = Set<String>()
+    private var resultShown: String?
+
+    /// The app and the daemon on different versions: they update together.
+    var versionMismatch: String? {
+        guard let u = state?.update, u.current != Store.appVersion else { return nil }
+        return "The menu bar app is \(Store.appVersion), the daemon is \(u.current): update them together."
+    }
+
+    /// One notification per new version (the daemon says announce until told it was seen), and how
+    /// the last update ended, once.
+    private func noticeUpdate(_ u: UiUpdate?) {
+        guard let u else { return }
+        let center = UNUserNotificationCenter.current()
+        if u.announce, let l = u.latest, !announced.contains(l.version) {
+            announced.insert(l.version)
+            let content = UNMutableNotificationContent()
+            content.title = "tgmcp \(l.version) is out"
+            content.body = "Click to update: tgmcp and this app update together."
+            content.userInfo = ["update": l.version]
+            center.add(UNNotificationRequest(identifier: "update-\(l.version)", content: content, trigger: nil))
+            Task { _ = await self.post("/ui/update/seen", ["version": l.version]) }
+        }
+        if let p = u.progress, p.finished, !p.shown {
+            let key = "\(p.startedAt ?? "")|\(p.from)>\(p.to):\(p.phase)"
+            if resultShown != key {
+                resultShown = key
+                let content = UNMutableNotificationContent()
+                content.title = "tgmcp"
+                content.body = p.message
+                center.add(UNNotificationRequest(identifier: "updated-\(p.to)", content: content, trigger: nil))
+                Task { _ = await self.post("/ui/update/seen", ["progress": true]) }
+            }
+        }
+    }
+
+    /// A POST with a JSON answer: (status, body). Nil status when the daemon can't be asked.
+    private func post(_ path: String, _ body: [String: Any], timeout: TimeInterval = 4) async -> (Int?, [String: Any]?) {
+        guard var req = await request(path, method: "POST", body: body) else { return (nil, nil) }
+        req.timeoutInterval = timeout
+        guard let (data, resp) = try? await URLSession.shared.data(for: req) else { return (nil, nil) }
+        let code = (resp as? HTTPURLResponse)?.statusCode
+        if code == 401 || code == 403 { token = nil }
+        return (code, try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    /// Check for updates now: the daemon asks GitHub.
+    func checkForUpdates() async {
+        let asked = Date()
+        let (code, obj) = await post("/ui/update/check", [:], timeout: 30)
+        guard code == 200, let obj, let data = try? JSONSerialization.data(withJSONObject: obj),
+              let u = try? JSONDecoder().decode(UiUpdate.self, from: data) else {
+            show("Couldn't ask the daemon to check for updates.", ok: false)
+            return
+        }
+        // The daemon answers with what it knows even when GitHub can't be reached: its check time says whether this check got through.
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let checkedNow = u.checkedAt.flatMap { iso.date(from: $0) }.map { $0 >= asked.addingTimeInterval(-1) } ?? false
+        show(u.latest.map { "tgmcp \($0.version) is out." }
+            ?? (checkedNow ? "tgmcp \(u.current) is the latest." : "Couldn't reach GitHub just now. No newer release is known."))
+        await poll()
+    }
+
+    /// Asks first (what updating costs), then has the daemon start the update; it restarts the daemon and this app.
+    func confirmUpdate() async {
+        guard let latest = state?.update?.latest else { return }
+        let waiting = state?.approvals.count ?? 0
+        let alert = NSAlert()
+        alert.messageText = "Update to tgmcp \(latest.version)?"
+        alert.informativeText = "Updating restarts the daemon: drafts waiting for approval are dropped (\(waiting) waiting now), and open Claude sessions reconnect by themselves but keep their old tgmcp until they restart.\n\nmacOS will ask once whether tgmcp and Telegram MCP may use the \"telegram-mcp\" Keychain item: choose Always Allow."
+        alert.addButton(withTitle: "Update")
+        alert.addButton(withTitle: "Not now")
+        alert.addButton(withTitle: "Release notes")
+        NSApp.activate(ignoringOtherApps: true)
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            let (code, obj) = await post("/ui/update/install", ["version": latest.version])
+            let ok = code == 202
+            show((obj?["message"] as? String) ?? (ok ? "Updating to tgmcp \(latest.version)\u{2026}" : "Not updated."), ok: ok)
+            await poll()
+        case .alertThirdButtonReturn:
+            if let url = URL(string: latest.notesUrl), url.host == "github.com" { NSWorkspace.shared.open(url) }
+        default:
+            break
+        }
+    }
+
     func restartDaemon() {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -702,11 +855,13 @@ final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate {
         let edit = UNNotificationAction(identifier: "APPROVE", title: "Edit", options: [])
         let delete = UNNotificationAction(identifier: "APPROVE", title: "Delete", options: [.destructive])
         let keep = UNNotificationAction(identifier: "DENY", title: "Keep", options: [])
+        let create = UNNotificationAction(identifier: "APPROVE", title: "Create", options: [.authenticationRequired])
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "APPROVAL", actions: [approve, deny], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "APPROVAL_NEW", actions: [askNext, always, deny], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "APPROVAL_EDIT", actions: [edit, deny], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "APPROVAL_DELETE", actions: [delete, keep], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "APPROVAL_CREATE", actions: [create, deny], intentIdentifiers: [], options: []),
         ])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
@@ -715,6 +870,13 @@ final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate {
                                 withCompletionHandler done: @escaping () -> Void) {
         let id = response.notification.request.content.userInfo["approvalId"] as? String
         let action = response.actionIdentifier
+        if response.notification.request.content.userInfo["update"] != nil {
+            Task { @MainActor in
+                await self.store?.confirmUpdate()
+                done()
+            }
+            return
+        }
         Task { @MainActor in
             if let id, action == "APPROVE" { await self.store?.decide(id, approve: true, remember: "requireApproval") }
             if let id, action == "ALWAYS" { await self.store?.decide(id, approve: true, remember: "autoSend") }
@@ -1104,6 +1266,7 @@ enum Lucide {
         "message-circle": "M7.9 20A9 9 0 1 0 4 16.1L2 22Z",
         "moon": "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z",
         "pencil": "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z M15 5l4 4",
+        "plus": "M5 12h14 M12 5v14",
         "power": "M12 2v10 M18.4 6.6a9 9 0 1 1-12.77.04",
         "radio": "M4.9 19.1C1 15.2 1 8.8 4.9 4.9 M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5 M10,12 A2,2 0 1 0 14,12 A2,2 0 1 0 10,12 Z M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5 M19.1 4.9C23 8.8 23 15.1 19.1 19",
         "rotate-cw": "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8 M21 3v5h-5",
@@ -1596,6 +1759,8 @@ struct PanelView: View {
                 header
                 tabs
                 if page == .contacts { contactTools }
+                if let text = store.state?.update?.banner { updateBanner(text) }
+                if let text = store.versionMismatch { Banner(icon: "triangle-alert", tone: .warn, text: text) }
                 if let flash = store.flash { flashBanner(flash) }
             }
             .padding(.horizontal, 18).padding(.top, 18).padding(.bottom, 12)
@@ -1797,9 +1962,24 @@ struct PanelView: View {
             .transition(.opacity)
     }
 
+    /// A newer tgmcp, or the update running: Update… asks first, then the daemon and this app restart.
+    private func updateBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Banner(icon: "megaphone", tone: .info, text: text)
+            if let u = store.state?.update, u.latest != nil, !u.running {
+                FooterButton(icon: "external-link", title: "Update\u{2026}", help: "Install it: the daemon and this app restart on the new version") {
+                    Task { await store.confirmUpdate() }
+                }
+            }
+        }
+    }
+
     private var footer: some View {
         HStack(spacing: 8) {
             FooterButton(icon: "rotate-cw", title: "Restart", help: "Restart the daemon (launchd starts it again)") { store.restartDaemon() }
+            FooterButton(icon: "search", title: "Updates", help: "tgmcp \(Store.appVersion): check for a newer release") {
+                Task { await store.checkForUpdates() }
+            }
             Text("Esc closes \u{00B7} \u{2318}1\u{2013}3 tabs \u{00B7} \u{2318}F find")
                 .font(.system(size: 10)).foregroundStyle(p.fg3).lineLimit(1).minimumScaleFactor(0.8)
             Spacer(minLength: 4)
@@ -1960,8 +2140,10 @@ struct ApprovalCard: View {
                 infoLine("pencil", "Edit \(item.messageLabel), which Claude sent earlier").padding(.top, 10)
             } else if item.isDelete {
                 infoLine("trash-2", "Delete \(item.messageLabel) for everyone in the chat").padding(.top, 10)
+            } else if item.isCreate {
+                infoLine("plus", "Create a new chat on your Telegram account").padding(.top, 10)
             }
-            message.padding(.top, item.isEdit || item.isDelete ? 6 : 10)
+            message.padding(.top, item.isEdit || item.isDelete || item.isCreate ? 6 : 10)
             infoLine("terminal", "Asked by \(item.sessionLabel)").padding(.top, 8)
             infoLine("info", item.reason).padding(.top, 3).help(item.reason)
             if item.firstTime { firstTime.padding(.top, 10) }
@@ -2009,9 +2191,12 @@ struct ApprovalCard: View {
         }
         .buttonStyle(.plain)
         .help(item.isEdit ? "The message as the chat sees it now, and the exact new text"
-              : item.isDelete ? "The message Claude wants to delete for everyone" : "The exact message Claude wants to send")
+              : item.isDelete ? "The message Claude wants to delete for everyone"
+              : item.isCreate ? "The chat Claude wants to create: type, name, username and discussion group"
+              : "The exact message Claude wants to send")
         .accessibilityLabel(Text(verbatim: item.isEdit ? "Now: \(item.previousText ?? ""). Will say: \(item.text)"
-                                 : item.isDelete ? "Message to delete: \(item.text)" : "Message: \(item.text)"))
+                                 : item.isDelete ? "Message to delete: \(item.text)"
+                                 : item.isCreate ? "Chat to create: \(item.text)" : "Message: \(item.text)"))
         .accessibilityHint(long ? Text(expanded ? "Shows less" : "Shows the whole message") : Text(verbatim: ""))
     }
 
@@ -2092,7 +2277,7 @@ struct ApprovalCard: View {
     }
 
     /// Deny, and Send for a chat that has a rule (a new chat's two ways to send are in its box above).
-    /// An edit offers Deny / Edit, a delete Keep / Delete.
+    /// An edit offers Deny / Edit, a delete Keep / Delete, a new chat Deny / Create.
     private var actions: some View {
         HStack(spacing: 8) {
             Spacer()
@@ -2120,6 +2305,18 @@ struct ApprovalCard: View {
                 }
                 .buttonStyle(Pill(tint: .white, fill: Palette.redFill))
                 .help("Delete the message for everyone in the chat now. It can\u{2019}t be undone.")
+            } else if item.isCreate {
+                Button("Deny") { Task { await store.decide(item.id, approve: false) } }
+                    .buttonStyle(Pill(tint: p.red))
+                    .help("Don\u{2019}t create it. Claude is told you said no.")
+                Button { Task { await store.decide(item.id, approve: true) } } label: {
+                    HStack(spacing: 6) {
+                        LucideIcon("plus", size: 13)
+                        Text(busy ? "Creating\u{2026}" : "Create")
+                    }
+                }
+                .buttonStyle(Pill(tint: .white, fill: Palette.greenFill))
+                .help("Create this chat on your account now, exactly as described")
             } else {
                 Button("Deny") { Task { await store.decide(item.id, approve: false) } }
                     .buttonStyle(Pill(tint: p.red))
